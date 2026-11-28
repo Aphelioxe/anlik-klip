@@ -47,6 +47,7 @@ struct DesktopCapture {
     ComPtr<ID3D11VideoProcessor> vp;
     ComPtr<ID3D11VideoProcessorInputView> inView;
     RECT monRect{};
+    UINT outputIndex = 0;
     uint32_t srcW = 0;
     uint32_t srcH = 0;
     bool hasFrame = false;
@@ -80,7 +81,10 @@ struct DesktopCapture {
         if (FAILED(dxgiDev->GetAdapter(adapter.Put())) || !adapter) return false;
 
         ComPtr<IDXGIOutput> output;
-        if (FAILED(adapter->EnumOutputs(0, output.Put())) || !output) return false;
+        if ((FAILED(adapter->EnumOutputs(outputIndex, output.Put())) || !output) &&
+            (outputIndex == 0 || FAILED(adapter->EnumOutputs(0, output.Put())) || !output)) {
+            return false;
+        }
 
         DXGI_OUTPUT_DESC od{};
         if (SUCCEEDED(output->GetDesc(&od))) {
@@ -322,9 +326,85 @@ void VideoEngine::ThreadMain(int64_t masterStartQpc, uint32_t dstW, uint32_t dst
     ComPtr<ID3D11DeviceContext> ctx;
     D3D_FEATURE_LEVEL flOut = D3D_FEATURE_LEVEL_11_0;
     D3D_FEATURE_LEVEL fls[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
-    HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
-        D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-        fls, 2, D3D11_SDK_VERSION, dev.Put(), &flOut, ctx.Put());
+    UINT chosenOutputIdx = 0;
+    HRESULT hr = E_FAIL;
+
+    {
+        ComPtr<IDXGIFactory1> factory;
+        if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), factory.PutVoid())) && factory) {
+            ComPtr<ID3D11Device> fallbackDev;
+            ComPtr<ID3D11DeviceContext> fallbackCtx;
+            UINT fallbackOutIdx = 0;
+            std::wstring fallbackDesc;
+
+            for (UINT aIdx = 0;; ++aIdx) {
+                ComPtr<IDXGIAdapter1> candAdap;
+                if (factory->EnumAdapters1(aIdx, candAdap.Put()) == DXGI_ERROR_NOT_FOUND || !candAdap) break;
+                DXGI_ADAPTER_DESC1 adesc{};
+                candAdap->GetDesc1(&adesc);
+                if (adesc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) continue;
+
+                for (UINT oIdx = 0;; ++oIdx) {
+                    ComPtr<IDXGIOutput> out;
+                    if (candAdap->EnumOutputs(oIdx, out.Put()) == DXGI_ERROR_NOT_FOUND || !out) break;
+                    DXGI_OUTPUT_DESC od{};
+                    if (FAILED(out->GetDesc(&od)) || !od.AttachedToDesktop) continue;
+
+                    const bool isPrimary = (od.DesktopCoordinates.left <= 0 && od.DesktopCoordinates.top <= 0 &&
+                                            od.DesktopCoordinates.right > 0 && od.DesktopCoordinates.bottom > 0);
+                    ComPtr<ID3D11Device> candDev;
+                    ComPtr<ID3D11DeviceContext> candCtx;
+                    D3D_FEATURE_LEVEL candFl = D3D_FEATURE_LEVEL_11_0;
+                    HRESULT dhr = D3D11CreateDevice(candAdap.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
+                        D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                        fls, 2, D3D11_SDK_VERSION, candDev.Put(), &candFl, candCtx.Put());
+                    if (FAILED(dhr) || !candDev) continue;
+
+                    ComPtr<ID3D11VideoDevice> testVd;
+                    if (FAILED(candDev->QueryInterface(__uuidof(ID3D11VideoDevice), testVd.PutVoid())) || !testVd) continue;
+
+                    ComPtr<IDXGIOutput1> out1;
+                    ComPtr<IDXGIOutputDuplication> testDupl;
+                    if (FAILED(out->QueryInterface(__uuidof(IDXGIOutput1), out1.PutVoid())) || !out1 ||
+                        FAILED(out1->DuplicateOutput(candDev.Get(), testDupl.Put())) || !testDupl) {
+                        continue;
+                    }
+                    testDupl.Reset();
+
+                    if (isPrimary) {
+                        dev = candDev;
+                        ctx = candCtx;
+                        flOut = candFl;
+                        chosenOutputIdx = oIdx;
+                        hr = S_OK;
+                        Logger::Log("VideoEngine: Selected primary DXGI adapter[%u] output[%u]: %ls",
+                            aIdx, oIdx, adesc.Description);
+                        break;
+                    }
+                    if (!fallbackDev) {
+                        fallbackDev = candDev;
+                        fallbackCtx = candCtx;
+                        fallbackOutIdx = oIdx;
+                        fallbackDesc = adesc.Description;
+                    }
+                }
+                if (dev) break;
+            }
+            if (!dev && fallbackDev) {
+                dev = fallbackDev;
+                ctx = fallbackCtx;
+                chosenOutputIdx = fallbackOutIdx;
+                hr = S_OK;
+                Logger::Log("VideoEngine: Selected fallback DXGI output[%u]: %ls", chosenOutputIdx, fallbackDesc.c_str());
+            }
+        }
+    }
+
+    if (!dev) {
+        hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+            fls, 2, D3D11_SDK_VERSION, dev.Put(), &flOut, ctx.Put());
+    }
     if (FAILED(hr) || !dev) {
         Logger::Log("VideoEngine: D3D11CreateDevice failed hr=0x%08lx", (unsigned long)hr);
         SetStatus(false, false, 0, 0, 0.0, L"", L"Direct3D 11 başlatılamadı.");
@@ -381,122 +461,142 @@ void VideoEngine::ThreadMain(int64_t masterStartQpc, uint32_t dstW, uint32_t dst
         }
     }
 
-    // Activate Hardware H.264 MFT (NVIDIA H.264 Encoder MFT)
+    // Activate Hardware H.264 MFT (matching DXGI adapter first, with software fallback)
     MFT_REGISTER_TYPE_INFO outType = { MFMediaType_Video, MFVideoFormat_H264 };
+    const uint32_t bitrateBps = bitrateKbps * 1000;
+    bool isHw = false;
+    bool isAsync = false;
+    bool useD3dInput = false;
+    std::wstring encName = L"H.264";
+    ComPtr<IMFTransform> venc;
+
+    auto tryConfigureMft = [&](IMFActivate* act, bool tryHw, bool requireD3d) -> bool {
+        if (!act) return false;
+        ComPtr<IMFTransform> cand;
+        if (FAILED(act->ActivateObject(__uuidof(IMFTransform), cand.PutVoid())) || !cand) return false;
+
+        bool candAsync = false;
+        {
+            ComPtr<IMFAttributes> attr;
+            if (SUCCEEDED(cand->GetAttributes(attr.Put())) && attr) {
+                UINT32 async = 0;
+                attr->GetUINT32(MF_TRANSFORM_ASYNC, &async);
+                if (async) {
+                    candAsync = true;
+                    attr->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE);
+                }
+            }
+        }
+
+        bool candD3d = false;
+        if (tryHw) {
+            HRESULT dhr = cand->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, reinterpret_cast<ULONG_PTR>(dxgiMgr.Get()));
+            candD3d = SUCCEEDED(dhr);
+            if (requireD3d && !candD3d) return false;
+        }
+
+        {
+            ComPtr<ICodecAPI> codec;
+            if (SUCCEEDED(cand->QueryInterface(IID_ICodecAPI, codec.PutVoid())) && codec) {
+                VARIANT v;
+                VariantInit(&v);
+                v.vt = VT_UI4; v.ulVal = eAVEncCommonRateControlMode_CBR;
+                codec->SetValue(&CODECAPI_AVEncCommonRateControlMode, &v);
+                v.ulVal = bitrateBps;
+                codec->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v);
+                v.ulVal = fps; // 1-second IDR GOP
+                codec->SetValue(&CODECAPI_AVEncMPVGOPSize, &v);
+                v.vt = VT_BOOL; v.boolVal = VARIANT_TRUE;
+                codec->SetValue(&CODECAPI_AVLowLatencyMode, &v);
+            }
+        }
+
+        ComPtr<IMFMediaType> outMT;
+        MFCreateMediaType(outMT.Put());
+        outMT->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+        outMT->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
+        MFSetAttributeSize(outMT.Get(), MF_MT_FRAME_SIZE, dstW, dstH);
+        MFSetAttributeRatio(outMT.Get(), MF_MT_FRAME_RATE, fps, 1);
+        outMT->SetUINT32(MF_MT_AVG_BITRATE, bitrateBps);
+        outMT->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+        outMT->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High);
+        outMT->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
+        outMT->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
+        outMT->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
+        outMT->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
+        if (FAILED(cand->SetOutputType(0, outMT.Get(), 0))) return false;
+
+        ComPtr<IMFMediaType> inMT;
+        MFCreateMediaType(inMT.Put());
+        inMT->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+        inMT->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
+        MFSetAttributeSize(inMT.Get(), MF_MT_FRAME_SIZE, dstW, dstH);
+        MFSetAttributeRatio(inMT.Get(), MF_MT_FRAME_RATE, fps, 1);
+        inMT->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+        inMT->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
+        inMT->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
+        inMT->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
+        inMT->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
+        if (FAILED(cand->SetInputType(0, inMT.Get(), 0))) return false;
+
+        WCHAR nameBuf[256] = {};
+        UINT32 nLen = 0;
+        if (SUCCEEDED(act->GetString(MFT_FRIENDLY_NAME_Attribute, nameBuf, 256, &nLen)) && nLen > 0) {
+            encName = nameBuf;
+        } else {
+            encName = tryHw ? L"Donanım H.264" : L"Yazılım H.264";
+        }
+        venc = cand;
+        isHw = tryHw;
+        isAsync = candAsync;
+        useD3dInput = candD3d;
+        Logger::Log("VideoEngine: Selected encoder '%ls' hw=%d d3d=%d async=%d",
+            encName.c_str(), isHw ? 1 : 0, useD3dInput ? 1 : 0, isAsync ? 1 : 0);
+        return true;
+    };
+
     IMFActivate** acts = nullptr;
     UINT32 count = 0;
-    bool isHw = true;
-    std::wstring encName = L"Donanım H.264";
-
     hr = MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER,
         MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
         nullptr, &outType, &acts, &count);
-    if (FAILED(hr) || count == 0) {
-        if (acts) CoTaskMemFree(acts);
+    if (SUCCEEDED(hr) && count > 0) {
+        // First pass: prefer zero-copy HW MFT matching the active DXGI adapter
+        for (UINT32 i = 0; i < count && !venc; ++i) {
+            tryConfigureMft(acts[i], true, true);
+        }
+        // Second pass: any HW MFT (with CPU NV12 staging fallback)
+        for (UINT32 i = 0; i < count && !venc; ++i) {
+            tryConfigureMft(acts[i], true, false);
+        }
+    }
+    if (acts) {
+        for (UINT32 i = 0; i < count; ++i) acts[i]->Release();
+        CoTaskMemFree(acts);
         acts = nullptr;
         count = 0;
-        isHw = false;
-        encName = L"Yazılım H.264";
+    }
+
+    if (!venc) {
         hr = MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER,
             MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER,
             nullptr, &outType, &acts, &count);
-    }
-
-    ComPtr<IMFTransform> venc;
-    if (SUCCEEDED(hr) && count > 0) {
-        WCHAR nameBuf[256] = {};
-        UINT32 nLen = 0;
-        if (SUCCEEDED(acts[0]->GetString(MFT_FRIENDLY_NAME_Attribute, nameBuf, 256, &nLen)) && nLen > 0) {
-            encName = nameBuf;
-        }
-        hr = acts[0]->ActivateObject(__uuidof(IMFTransform), venc.PutVoid());
-        for (UINT32 i = 0; i < count; ++i) acts[i]->Release();
-        CoTaskMemFree(acts);
-    } else {
-        if (acts) CoTaskMemFree(acts);
-        Logger::Log("VideoEngine: No H.264 encoder MFT found hr=0x%08lx", (unsigned long)hr);
-        SetStatus(false, false, 0, 0, 0.0, L"", L"H.264 kodlayıcı bulunamadı.");
-        return;
-    }
-
-    if (FAILED(hr) || !venc) {
-        Logger::Log("VideoEngine: ActivateObject H.264 failed hr=0x%08lx", (unsigned long)hr);
-        SetStatus(false, false, 0, 0, 0.0, L"", L"H.264 kodlayıcı başlatılamadı.");
-        return;
-    }
-
-    bool isAsync = false;
-    {
-        ComPtr<IMFAttributes> attr;
-        if (SUCCEEDED(venc->GetAttributes(attr.Put())) && attr) {
-            UINT32 async = 0;
-            attr->GetUINT32(MF_TRANSFORM_ASYNC, &async);
-            if (async) {
-                isAsync = true;
-                attr->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE);
+        if (SUCCEEDED(hr) && count > 0) {
+            for (UINT32 i = 0; i < count && !venc; ++i) {
+                tryConfigureMft(acts[i], false, false);
             }
         }
-    }
-
-    bool useD3dInput = false;
-    if (isHw) {
-        HRESULT dhr = venc->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, reinterpret_cast<ULONG_PTR>(dxgiMgr.Get()));
-        useD3dInput = SUCCEEDED(dhr);
-        Logger::Log("VideoEngine: SET_D3D_MANAGER hr=0x%08lx", (unsigned long)dhr);
-    }
-
-    const uint32_t bitrateBps = bitrateKbps * 1000;
-    {
-        ComPtr<ICodecAPI> codec;
-        if (SUCCEEDED(venc->QueryInterface(IID_ICodecAPI, codec.PutVoid())) && codec) {
-            VARIANT v;
-            VariantInit(&v);
-            v.vt = VT_UI4; v.ulVal = eAVEncCommonRateControlMode_CBR;
-            codec->SetValue(&CODECAPI_AVEncCommonRateControlMode, &v);
-            v.ulVal = bitrateBps;
-            codec->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v);
-            v.ulVal = fps; // 1-second IDR GOP
-            codec->SetValue(&CODECAPI_AVEncMPVGOPSize, &v);
-            v.vt = VT_BOOL; v.boolVal = VARIANT_TRUE;
-            codec->SetValue(&CODECAPI_AVLowLatencyMode, &v);
+        if (acts) {
+            for (UINT32 i = 0; i < count; ++i) acts[i]->Release();
+            CoTaskMemFree(acts);
+            acts = nullptr;
+            count = 0;
         }
     }
 
-    ComPtr<IMFMediaType> outMT;
-    MFCreateMediaType(outMT.Put());
-    outMT->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-    outMT->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
-    MFSetAttributeSize(outMT.Get(), MF_MT_FRAME_SIZE, dstW, dstH);
-    MFSetAttributeRatio(outMT.Get(), MF_MT_FRAME_RATE, fps, 1);
-    outMT->SetUINT32(MF_MT_AVG_BITRATE, bitrateBps);
-    outMT->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-    outMT->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High);
-    outMT->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
-    outMT->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
-    outMT->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
-    outMT->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
-    hr = venc->SetOutputType(0, outMT.Get(), 0);
-    if (FAILED(hr)) {
-        Logger::Log("VideoEngine: SetOutputType failed hr=0x%08lx", (unsigned long)hr);
-        SetStatus(false, isHw, 0, 0, 0.0, encName, L"Video çıkış formatı ayarlanamadı.");
-        return;
-    }
-
-    ComPtr<IMFMediaType> inMT;
-    MFCreateMediaType(inMT.Put());
-    inMT->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-    inMT->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
-    MFSetAttributeSize(inMT.Get(), MF_MT_FRAME_SIZE, dstW, dstH);
-    MFSetAttributeRatio(inMT.Get(), MF_MT_FRAME_RATE, fps, 1);
-    inMT->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-    inMT->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
-    inMT->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
-    inMT->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
-    inMT->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
-    hr = venc->SetInputType(0, inMT.Get(), 0);
-    if (FAILED(hr)) {
-        Logger::Log("VideoEngine: SetInputType failed hr=0x%08lx", (unsigned long)hr);
-        SetStatus(false, isHw, 0, 0, 0.0, encName, L"Video giriş formatı ayarlanamadı.");
+    if (!venc) {
+        Logger::Log("VideoEngine: No compatible H.264 encoder MFT found hr=0x%08lx", (unsigned long)hr);
+        SetStatus(false, false, 0, 0, 0.0, L"", L"H.264 kodlayıcı başlatılamadı.");
         return;
     }
 
@@ -577,6 +677,7 @@ void VideoEngine::ThreadMain(int64_t masterStartQpc, uint32_t dstW, uint32_t dst
     }
 
     DesktopCapture cap;
+    cap.outputIndex = chosenOutputIdx;
     ID3D11VideoProcessorEnumerator* boundEnum = nullptr;
 
     HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
