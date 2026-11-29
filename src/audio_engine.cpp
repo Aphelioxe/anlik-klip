@@ -61,7 +61,7 @@ inline float ReadSampleAsFloat(const uint8_t* ptr, const PcmFormatInfo& fmt) {
     if (fmt.isFloat) {
         float v = 0.0f;
         memcpy(&v, ptr, sizeof(float));
-        return v;
+        return std::isfinite(v) ? v : 0.0f;
     }
     if (fmt.bitsPerSample == 16) {
         int16_t v = 0;
@@ -97,19 +97,19 @@ void DownmixFrameToStereo(const uint8_t* framePtr, const PcmFormatInfo& fmt, flo
         return;
     }
     if (ch == 6) {
-        // 5.1: FL, FR, FC, LFE, BL, BR
+        // 5.1: FL, FR, FC, LFE, BL, BR (ITU-R BS.775 scaled with headroom + light LFE)
         float fl = ReadSampleAsFloat(framePtr + 0 * bps, fmt);
         float fr = ReadSampleAsFloat(framePtr + 1 * bps, fmt);
         float fc = ReadSampleAsFloat(framePtr + 2 * bps, fmt);
         float lfe = ReadSampleAsFloat(framePtr + 3 * bps, fmt);
         float bl = ReadSampleAsFloat(framePtr + 4 * bps, fmt);
         float br = ReadSampleAsFloat(framePtr + 5 * bps, fmt);
-        outL = fl + 0.7071f * fc + 0.5f * lfe + 0.7071f * bl;
-        outR = fr + 0.7071f * fc + 0.5f * lfe + 0.7071f * br;
+        outL = 0.78f * (fl + 0.7071f * fc + 0.15f * lfe + 0.5f * bl);
+        outR = 0.78f * (fr + 0.7071f * fc + 0.15f * lfe + 0.5f * br);
         return;
     }
     if (ch == 8) {
-        // 7.1: FL, FR, FC, LFE, BL, BR, SL, SR
+        // 7.1: FL, FR, FC, LFE, BL, BR, SL, SR (normalized to prevent +10 dB surround clipping)
         float fl = ReadSampleAsFloat(framePtr + 0 * bps, fmt);
         float fr = ReadSampleAsFloat(framePtr + 1 * bps, fmt);
         float fc = ReadSampleAsFloat(framePtr + 2 * bps, fmt);
@@ -118,8 +118,8 @@ void DownmixFrameToStereo(const uint8_t* framePtr, const PcmFormatInfo& fmt, flo
         float br = ReadSampleAsFloat(framePtr + 5 * bps, fmt);
         float sl = ReadSampleAsFloat(framePtr + 6 * bps, fmt);
         float sr = ReadSampleAsFloat(framePtr + 7 * bps, fmt);
-        outL = fl + 0.7071f * fc + 0.5f * lfe + 0.5f * bl + 0.5f * sl;
-        outR = fr + 0.7071f * fc + 0.5f * lfe + 0.5f * br + 0.5f * sr;
+        outL = 0.65f * (fl + 0.7071f * fc + 0.15f * lfe + 0.5f * bl + 0.5f * sl);
+        outR = 0.65f * (fr + 0.7071f * fc + 0.15f * lfe + 0.5f * br + 0.5f * sr);
         return;
     }
     // Generic multi-channel fallback
@@ -514,10 +514,11 @@ std::wstring GetCurrentDefaultEndpointId(IMMDeviceEnumerator* en, EDataFlow flow
 }
 
 inline float SoftClip(float x) {
-    if (x > 1.0f || x < -1.0f) {
-        return std::tanh(x);
-    }
-    return x;
+    // C1-continuous soft knee limiter (0.85..1.0) with zero step discontinuity
+    const float ax = std::fabs(x);
+    if (ax <= 0.85f) return x;
+    const float lim = 0.85f + 0.15f * std::tanh((ax - 0.85f) / 0.15f);
+    return (x < 0.0f) ? -lim : lim;
 }
 
 /**
