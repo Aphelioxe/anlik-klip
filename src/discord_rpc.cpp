@@ -47,9 +47,11 @@ bool IsIgnoredNonGameExe(const wchar_t* exeName) {
         L"LockApp.exe", L"ApplicationFrameHost.exe", L"SystemSettings.exe", L"Taskmgr.exe",
         L"AnlikKlip.exe", L"Discord.exe", L"DiscordPTB.exe", L"DiscordCanary.exe",
         L"chrome.exe", L"msedge.exe", L"firefox.exe", L"opera.exe", L"brave.exe",
-        L"Code.exe", L"devenv.exe", L"WindowsTerminal.exe", L"cmd.exe", L"powershell.exe",
-        L"pwsh.exe", L"notepad.exe", L"Spotify.exe", L"steam.exe", L"steamwebhelper.exe",
-        L"EpicGamesLauncher.exe", L"RiotClientServices.exe", L"RiotClientUx.exe"
+        L"Code.exe", L"Antigravity.exe", L"Cursor.exe", L"devenv.exe", L"WindowsTerminal.exe",
+        L"cmd.exe", L"powershell.exe", L"pwsh.exe", L"notepad.exe", L"Taskmgr.exe",
+        L"Spotify.exe", L"obs64.exe", L"vlc.exe", L"mpv.exe",
+        L"steam.exe", L"steamwebhelper.exe", L"EpicGamesLauncher.exe",
+        L"RiotClientServices.exe", L"RiotClientUx.exe"
     };
     for (const wchar_t* ig : kIgnored) {
         if (_wcsicmp(exeName, ig) == 0) return true;
@@ -103,7 +105,10 @@ std::string DetectActiveGameNameUtf8() {
     if (eq(L"TslGame.exe")) return "PUBG";
     if (eq(L"RainbowSix.exe") || eq(L"RainbowSix_BE.exe") || eq(L"RainbowSix_Vulkan.exe")) return "Rainbow Six Siege";
 
-    // Fallback: only report unrecognized executables if window covers most of screen (borderless/fullscreen game)
+    // Fallback: only report unrecognized executables if window is true fullscreen/borderless (no caption)
+    LONG_PTR style = GetWindowLongPtrW(fg, GWL_STYLE);
+    if ((style & WS_CAPTION) != 0) return {};
+
     RECT wr{}, mr{};
     HMONITOR hMon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
     MONITORINFO mi{};
@@ -114,7 +119,7 @@ std::string DetectActiveGameNameUtf8() {
         int wh = wr.bottom - wr.top;
         int mw = mr.right - mr.left;
         int mh = mr.bottom - mr.top;
-        if (mw > 0 && mh > 0 && ww >= (mw * 92) / 100 && wh >= (mh * 92) / 100) {
+        if (mw > 0 && mh > 0 && ww >= mw && wh >= mh) {
             size_t dot = exeName.find_last_of(L'.');
             std::wstring stem = (dot != std::wstring::npos) ? exeName.substr(0, dot) : exeName;
             if (stem.size() > 28) stem.resize(28);
