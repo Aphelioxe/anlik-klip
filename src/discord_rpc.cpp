@@ -180,6 +180,9 @@ const char* GameIconUrl(const std::string& gameName) {
     if (gameName == "Rainbow Six Siege") return "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/359550/header.jpg";
     if (gameName == "Overwatch 2") return "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/2357570/header.jpg";
     if (gameName == "Rocket League") return "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/252950/header.jpg";
+    if (gameName == "Minecraft") return "https://upload.wikimedia.org/wikipedia/commons/8/84/Minecraft_Logo_%28higher_quality%29.png";
+    if (gameName == "Fortnite") return "https://upload.wikimedia.org/wikipedia/commons/7/7c/Fortnite_F_lettermark_logo.png";
+    if (gameName == "osu!") return "https://upload.wikimedia.org/wikipedia/commons/2/29/Osu%21_logo_2024.png";
     return kAppIconUrl;
 }
 
@@ -364,22 +367,38 @@ void DiscordRpc::ThreadMain() {
             if (!gameName.empty()) {
                 std::string details = "Clipping " + gameName;
                 const char* largeImg = GameIconUrl(gameName);
-                snprintf(body, sizeof(body),
-                    "{\"cmd\":\"SET_ACTIVITY\",\"args\":{\"pid\":%lu,\"activity\":{"
-                    "\"details\":\"%s\","
-                    "\"state\":\"with Anlık Klip\","
-                    "\"timestamps\":{\"start\":%lld},"
-                    "\"assets\":{\"large_image\":\"%s\",\"large_text\":\"%s\","
-                    "\"small_image\":\"%s\",\"small_text\":\"Anlık Klip\"},"
-                    "\"instance\":false}},"
-                    "\"nonce\":\"%llu\"}",
-                    static_cast<unsigned long>(GetCurrentProcessId()),
-                    JsonEscape(details).c_str(),
-                    static_cast<long long>(sessionStartEpoch),
-                    largeImg,
-                    JsonEscape(gameName).c_str(),
-                    kAppIconUrl,
-                    static_cast<unsigned long long>(nonceCounter++));
+                if (strcmp(largeImg, kAppIconUrl) != 0) {
+                    snprintf(body, sizeof(body),
+                        "{\"cmd\":\"SET_ACTIVITY\",\"args\":{\"pid\":%lu,\"activity\":{"
+                        "\"details\":\"%s\","
+                        "\"state\":\"with Anlık Klip\","
+                        "\"timestamps\":{\"start\":%lld},"
+                        "\"assets\":{\"large_image\":\"%s\",\"large_text\":\"%s\","
+                        "\"small_image\":\"%s\",\"small_text\":\"Anlık Klip\"},"
+                        "\"instance\":false}},"
+                        "\"nonce\":\"%llu\"}",
+                        static_cast<unsigned long>(GetCurrentProcessId()),
+                        JsonEscape(details).c_str(),
+                        static_cast<long long>(sessionStartEpoch),
+                        largeImg,
+                        JsonEscape(gameName).c_str(),
+                        kAppIconUrl,
+                        static_cast<unsigned long long>(nonceCounter++));
+                } else {
+                    snprintf(body, sizeof(body),
+                        "{\"cmd\":\"SET_ACTIVITY\",\"args\":{\"pid\":%lu,\"activity\":{"
+                        "\"details\":\"%s\","
+                        "\"state\":\"with Anlık Klip\","
+                        "\"timestamps\":{\"start\":%lld},"
+                        "\"assets\":{\"large_image\":\"%s\",\"large_text\":\"Anlık Klip\"},"
+                        "\"instance\":false}},"
+                        "\"nonce\":\"%llu\"}",
+                        static_cast<unsigned long>(GetCurrentProcessId()),
+                        JsonEscape(details).c_str(),
+                        static_cast<long long>(sessionStartEpoch),
+                        kAppIconUrl,
+                        static_cast<unsigned long long>(nonceCounter++));
+                }
             } else {
                 snprintf(body, sizeof(body),
                     "{\"cmd\":\"SET_ACTIVITY\",\"args\":{\"pid\":%lu,\"activity\":{"
