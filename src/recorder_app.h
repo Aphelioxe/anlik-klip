@@ -2,6 +2,7 @@
 
 #include "audio_engine.h"
 #include "config.h"
+#include "discord_rpc.h"
 #include "mobile_sync.h"
 #include "ring_buffer.h"
 #include "video_engine.h"
@@ -65,6 +66,7 @@ private:
     AudioEngine audio_;
     VideoEngine video_;
     MobileSyncServer mobile_;
+    DiscordRpc discord_;
 
     std::atomic<bool> running_{false};
     std::atomic<bool> saving_{false};

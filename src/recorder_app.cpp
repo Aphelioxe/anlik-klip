@@ -15,9 +15,18 @@ RecorderApp::RecorderApp(std::wstring iniPath)
     if (cfg_.mobileSyncEnabled) {
         SyncMobileServer();
     }
+    discord_.Start("1577699652088631306", [this]() -> DiscordActivityState {
+        DiscordActivityState s;
+        s.recording = running_.load();
+        s.clipSeconds = cfg_.clipSeconds;
+        s.height = cfg_.height;
+        s.fps = cfg_.fps;
+        return s;
+    });
 }
 
 RecorderApp::~RecorderApp() {
+    discord_.Stop();
     mobile_.Stop();
     StopBuffering();
     std::lock_guard<std::mutex> lk(saveThreadMutex_);
@@ -47,6 +56,7 @@ void RecorderApp::StartBuffering() {
         static_cast<uint32_t>(cfg_.fps),
         static_cast<uint32_t>(cfg_.bitrateKbps));
     running_.store(true);
+    discord_.NotifyStateChanged();
 }
 
 void RecorderApp::StopBuffering() {
@@ -55,6 +65,7 @@ void RecorderApp::StopBuffering() {
     video_.Stop();
     audio_.Stop();
     ring_.Clear();
+    discord_.NotifyStateChanged();
 }
 
 void RecorderApp::ToggleBuffering() {
@@ -95,6 +106,7 @@ void RecorderApp::ApplyConfig(const AppConfig& newCfg) {
         StartBuffering();
     }
     SyncMobileServer();
+    discord_.NotifyStateChanged();
 }
 
 void RecorderApp::SyncMobileServer() {
