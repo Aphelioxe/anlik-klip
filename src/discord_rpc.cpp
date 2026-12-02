@@ -296,37 +296,37 @@ void DiscordRpc::ThreadMain() {
 
         DiscordActivityState st{};
         if (stateProvider_) st = stateProvider_();
+        (void)st;
 
         std::string gameName = DetectActiveGameNameUtf8();
-        std::string details = !gameName.empty()
-            ? ("with " + gameName)
-            : (st.recording ? "Klip kaydı aktif" : "Arka planda beklemede");
+        std::string details = !gameName.empty() ? ("with " + gameName) : std::string();
 
-        char stateBuf[128] = {};
-        if (st.recording) {
-            snprintf(stateBuf, sizeof(stateBuf), "Klip kaydı aktif • %d sn • %dp%d",
-                st.clipSeconds, st.height, st.fps);
-        } else {
-            snprintf(stateBuf, sizeof(stateBuf), "Kayıt duraklatıldı");
-        }
-        std::string stateStr(stateBuf);
-
-        const std::string curKey = details + "\n" + stateStr;
+        const std::string curKey = details;
         if (curKey != lastPayloadKey) {
             char body[1024] = {};
-            snprintf(body, sizeof(body),
-                "{\"cmd\":\"SET_ACTIVITY\",\"args\":{\"pid\":%lu,\"activity\":{"
-                "\"details\":\"%s\","
-                "\"state\":\"%s\","
-                "\"timestamps\":{\"start\":%lld},"
-                "\"assets\":{\"large_image\":\"anlikklip\",\"large_text\":\"Anlık Klip\"},"
-                "\"instance\":false}},"
-                "\"nonce\":\"%llu\"}",
-                static_cast<unsigned long>(GetCurrentProcessId()),
-                JsonEscape(details).c_str(),
-                JsonEscape(stateStr).c_str(),
-                static_cast<long long>(sessionStartEpoch),
-                static_cast<unsigned long long>(nonceCounter++));
+            if (!details.empty()) {
+                snprintf(body, sizeof(body),
+                    "{\"cmd\":\"SET_ACTIVITY\",\"args\":{\"pid\":%lu,\"activity\":{"
+                    "\"details\":\"%s\","
+                    "\"timestamps\":{\"start\":%lld},"
+                    "\"assets\":{\"large_image\":\"anlikklip\",\"large_text\":\"Anlık Klip\"},"
+                    "\"instance\":false}},"
+                    "\"nonce\":\"%llu\"}",
+                    static_cast<unsigned long>(GetCurrentProcessId()),
+                    JsonEscape(details).c_str(),
+                    static_cast<long long>(sessionStartEpoch),
+                    static_cast<unsigned long long>(nonceCounter++));
+            } else {
+                snprintf(body, sizeof(body),
+                    "{\"cmd\":\"SET_ACTIVITY\",\"args\":{\"pid\":%lu,\"activity\":{"
+                    "\"timestamps\":{\"start\":%lld},"
+                    "\"assets\":{\"large_image\":\"anlikklip\",\"large_text\":\"Anlık Klip\"},"
+                    "\"instance\":false}},"
+                    "\"nonce\":\"%llu\"}",
+                    static_cast<unsigned long>(GetCurrentProcessId()),
+                    static_cast<long long>(sessionStartEpoch),
+                    static_cast<unsigned long long>(nonceCounter++));
+            }
 
             if (!WriteFrame(1, body)) {
                 Logger::Log("DiscordRpc: WriteFrame failed, reconnecting");
