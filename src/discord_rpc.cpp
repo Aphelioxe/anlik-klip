@@ -59,13 +59,11 @@ bool IsIgnoredNonGameExe(const wchar_t* exeName) {
     return false;
 }
 
-std::string DetectActiveGameNameUtf8() {
-    HWND fg = GetForegroundWindow();
-    if (!fg) return {};
+std::wstring GetExeNameForHwnd(HWND hwnd) {
+    if (!hwnd) return {};
     DWORD pid = 0;
-    GetWindowThreadProcessId(fg, &pid);
+    GetWindowThreadProcessId(hwnd, &pid);
     if (!pid) return {};
-
     HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (!hProc) return {};
     wchar_t path[MAX_PATH] = {};
@@ -77,17 +75,32 @@ std::string DetectActiveGameNameUtf8() {
         exeName = (sl != std::wstring::npos) ? full.substr(sl + 1) : full;
     }
     CloseHandle(hProc);
-    if (exeName.empty() || IsIgnoredNonGameExe(exeName.c_str())) return {};
+    return exeName;
+}
+
+std::string KnownGameFromWindow(HWND hwnd, std::wstring* outExeName = nullptr) {
+    std::wstring exeName = GetExeNameForHwnd(hwnd);
+    if (outExeName) *outExeName = exeName;
+    if (exeName.empty()) return {};
 
     auto eq = [&](const wchar_t* s) { return _wcsicmp(exeName.c_str(), s) == 0; };
-    if (eq(L"RobloxPlayerBeta.exe") || eq(L"RobloxStudioBeta.exe")) return "Roblox";
+    if (eq(L"ApplicationFrameHost.exe")) {
+        wchar_t title[256] = {};
+        if (GetWindowTextW(hwnd, title, 256) > 0 && wcscmp(title, L"Roblox") == 0) {
+            return "Roblox";
+        }
+        return {};
+    }
+    if (IsIgnoredNonGameExe(exeName.c_str())) return {};
+
+    if (eq(L"RobloxPlayerBeta.exe") || eq(L"RobloxStudioBeta.exe") || eq(L"RobloxPlayerLauncher.exe")) return "Roblox";
     if (eq(L"VALORANT-Win64-Shipping.exe") || eq(L"VALORANT.exe")) return "Valorant";
     if (eq(L"League of Legends.exe")) return "League of Legends";
     if (eq(L"cs2.exe") || eq(L"csgo.exe")) return "Counter-Strike 2";
     if (eq(L"osu!.exe")) return "osu!";
     if (eq(L"javaw.exe") || eq(L"Minecraft.Windows.exe")) {
         wchar_t title[256] = {};
-        if (GetWindowTextW(fg, title, 256) > 0) {
+        if (GetWindowTextW(hwnd, title, 256) > 0) {
             std::wstring wt(title);
             if (wt.find(L"Minecraft") != std::wstring::npos || wt.find(L"Lunar") != std::wstring::npos ||
                 wt.find(L"Badlion") != std::wstring::npos || wt.find(L"Feather") != std::wstring::npos) {
@@ -104,29 +117,53 @@ std::string DetectActiveGameNameUtf8() {
     if (eq(L"dota2.exe")) return "Dota 2";
     if (eq(L"TslGame.exe")) return "PUBG";
     if (eq(L"RainbowSix.exe") || eq(L"RainbowSix_BE.exe") || eq(L"RainbowSix_Vulkan.exe")) return "Rainbow Six Siege";
+    return {};
+}
 
-    // Fallback: only report unrecognized executables if window is true fullscreen/borderless (no caption)
-    LONG_PTR style = GetWindowLongPtrW(fg, GWL_STYLE);
-    if ((style & WS_CAPTION) != 0) return {};
+std::string DetectActiveGameNameUtf8() {
+    HWND fg = GetForegroundWindow();
+    std::wstring fgExe;
+    if (fg) {
+        std::string known = KnownGameFromWindow(fg, &fgExe);
+        if (!known.empty()) return known;
 
-    RECT wr{}, mr{};
-    HMONITOR hMon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
-    MONITORINFO mi{};
-    mi.cbSize = sizeof(mi);
-    if (GetWindowRect(fg, &wr) && GetMonitorInfoW(hMon, &mi)) {
-        mr = mi.rcMonitor;
-        int ww = wr.right - wr.left;
-        int wh = wr.bottom - wr.top;
-        int mw = mr.right - mr.left;
-        int mh = mr.bottom - mr.top;
-        if (mw > 0 && mh > 0 && ww >= mw && wh >= mh) {
-            size_t dot = exeName.find_last_of(L'.');
-            std::wstring stem = (dot != std::wstring::npos) ? exeName.substr(0, dot) : exeName;
-            if (stem.size() > 28) stem.resize(28);
-            return WideToUtf8(stem);
+        // Fallback: only report unrecognized foreground executables if true fullscreen (no caption)
+        if (!fgExe.empty() && !IsIgnoredNonGameExe(fgExe.c_str())) {
+            LONG_PTR style = GetWindowLongPtrW(fg, GWL_STYLE);
+            if ((style & WS_CAPTION) == 0) {
+                RECT wr{}, mr{};
+                HMONITOR hMon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+                MONITORINFO mi{};
+                mi.cbSize = sizeof(mi);
+                if (GetWindowRect(fg, &wr) && GetMonitorInfoW(hMon, &mi)) {
+                    mr = mi.rcMonitor;
+                    int ww = wr.right - wr.left;
+                    int wh = wr.bottom - wr.top;
+                    int mw = mr.right - mr.left;
+                    int mh = mr.bottom - mr.top;
+                    if (mw > 0 && mh > 0 && ww >= mw && wh >= mh) {
+                        size_t dot = fgExe.find_last_of(L'.');
+                        std::wstring stem = (dot != std::wstring::npos) ? fgExe.substr(0, dot) : fgExe;
+                        if (stem.size() > 28) stem.resize(28);
+                        return WideToUtf8(stem);
+                    }
+                }
+            }
         }
     }
-    return {};
+
+    // If foreground window is a non-game app (e.g. user Alt-Tabbed to Discord), still detect running visible games
+    std::string bgGame;
+    EnumWindows([](HWND hwnd, LPARAM lParam) -> BOOL {
+        if (!IsWindowVisible(hwnd)) return TRUE;
+        std::string g = KnownGameFromWindow(hwnd);
+        if (!g.empty()) {
+            *reinterpret_cast<std::string*>(lParam) = std::move(g);
+            return FALSE;
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&bgGame));
+    return bgGame;
 }
 
 const char* kAppIconUrl = "https://raw.githubusercontent.com/Aphelioxe/anlik-klip/main/assets/anlikklip.png";
