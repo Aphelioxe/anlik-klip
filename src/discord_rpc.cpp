@@ -306,7 +306,7 @@ void DiscordRpc::ThreadMain() {
         std::string gameName = DetectActiveGameNameUtf8();
         std::string details = !gameName.empty() ? ("with " + gameName) : std::string();
 
-        const std::string curKey = details;
+        const std::string curKey = !details.empty() ? ("G:" + details) : "IDLE";
         if (curKey != lastPayloadKey) {
             char body[1024] = {};
             if (!details.empty()) {
