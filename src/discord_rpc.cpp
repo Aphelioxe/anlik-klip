@@ -129,6 +129,23 @@ std::string DetectActiveGameNameUtf8() {
     return {};
 }
 
+const char* kAppIconUrl = "https://raw.githubusercontent.com/Aphelioxe/anlik-klip/main/assets/anlikklip.png";
+
+const char* GameIconUrl(const std::string& gameName) {
+    if (gameName == "Roblox") return "https://upload.wikimedia.org/wikipedia/commons/3/38/Roblox_2022_Logo.png";
+    if (gameName == "Valorant") return "https://media.valorant-api.com/gamemodes/96bd3920-4f36-d026-2b28-c683eb0bcac5/displayicon.png";
+    if (gameName == "League of Legends") return "https://ddragon.leagueoflegends.com/cdn/14.24.1/img/profileicon/29.png";
+    if (gameName == "Counter-Strike 2") return "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/730/header.jpg";
+    if (gameName == "Dota 2") return "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/570/header.jpg";
+    if (gameName == "Apex Legends") return "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/1172470/header.jpg";
+    if (gameName == "GTA V" || gameName == "FiveM") return "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/271590/header.jpg";
+    if (gameName == "PUBG") return "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/578080/header.jpg";
+    if (gameName == "Rainbow Six Siege") return "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/359550/header.jpg";
+    if (gameName == "Overwatch 2") return "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/2357570/header.jpg";
+    if (gameName == "Rocket League") return "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/252950/header.jpg";
+    return kAppIconUrl;
+}
+
 } // namespace
 
 DiscordRpc::~DiscordRpc() {
@@ -304,32 +321,38 @@ void DiscordRpc::ThreadMain() {
         (void)st;
 
         std::string gameName = DetectActiveGameNameUtf8();
-        std::string details = !gameName.empty() ? ("with " + gameName) : std::string();
-
-        const std::string curKey = !details.empty() ? ("G:" + details) : "IDLE";
+        const std::string curKey = !gameName.empty() ? ("G:" + gameName) : "IDLE";
         if (curKey != lastPayloadKey) {
-            char body[1024] = {};
-            if (!details.empty()) {
+            char body[1536] = {};
+            if (!gameName.empty()) {
+                std::string details = "Clipping " + gameName;
+                const char* largeImg = GameIconUrl(gameName);
                 snprintf(body, sizeof(body),
                     "{\"cmd\":\"SET_ACTIVITY\",\"args\":{\"pid\":%lu,\"activity\":{"
                     "\"details\":\"%s\","
+                    "\"state\":\"with Anlık Klip\","
                     "\"timestamps\":{\"start\":%lld},"
-                    "\"assets\":{\"large_image\":\"anlikklip\",\"large_text\":\"Anlık Klip\"},"
+                    "\"assets\":{\"large_image\":\"%s\",\"large_text\":\"%s\","
+                    "\"small_image\":\"%s\",\"small_text\":\"Anlık Klip\"},"
                     "\"instance\":false}},"
                     "\"nonce\":\"%llu\"}",
                     static_cast<unsigned long>(GetCurrentProcessId()),
                     JsonEscape(details).c_str(),
                     static_cast<long long>(sessionStartEpoch),
+                    largeImg,
+                    JsonEscape(gameName).c_str(),
+                    kAppIconUrl,
                     static_cast<unsigned long long>(nonceCounter++));
             } else {
                 snprintf(body, sizeof(body),
                     "{\"cmd\":\"SET_ACTIVITY\",\"args\":{\"pid\":%lu,\"activity\":{"
                     "\"timestamps\":{\"start\":%lld},"
-                    "\"assets\":{\"large_image\":\"anlikklip\",\"large_text\":\"Anlık Klip\"},"
+                    "\"assets\":{\"large_image\":\"%s\",\"large_text\":\"Anlık Klip\"},"
                     "\"instance\":false}},"
                     "\"nonce\":\"%llu\"}",
                     static_cast<unsigned long>(GetCurrentProcessId()),
                     static_cast<long long>(sessionStartEpoch),
+                    kAppIconUrl,
                     static_cast<unsigned long long>(nonceCounter++));
             }
 
