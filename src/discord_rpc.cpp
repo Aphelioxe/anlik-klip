@@ -168,6 +168,24 @@ std::string DetectActiveGameNameUtf8() {
 
 const char* kAppIconUrl = "https://raw.githubusercontent.com/Aphelioxe/anlik-klip/main/assets/anlikklip.png";
 
+const char* GameIconUrl(const std::string& gameName) {
+    if (gameName == "Roblox") return "https://cdn.discordapp.com/app-icons/363445589247131668/f2b60e350a2097289b3b0b877495e55f.png?size=256";
+    if (gameName == "Valorant") return "https://cdn.discordapp.com/app-icons/700136079562375258/11f81959f4fdd76ca6c39c59eac256c1.png?size=256";
+    if (gameName == "League of Legends") return "https://cdn.discordapp.com/app-icons/1402418696126992445/7c99428541032ac02ec6981d88b78fb7.png?size=256";
+    if (gameName == "Counter-Strike 2") return "https://cdn.discordapp.com/app-icons/1158877933042143272/558f5a26ecb3b17c3dea3d15c1df537a.png?size=256";
+    if (gameName == "Minecraft") return "https://cdn.discordapp.com/app-icons/1402418491272986635/166fbad351ecdd02d11a3b464748f66b.png?size=256";
+    if (gameName == "Fortnite") return "https://cdn.discordapp.com/app-icons/1402418703554842694/c1864b38910c209afd5bf6423b672022.png?size=256";
+    if (gameName == "osu!") return "https://cdn.discordapp.com/app-icons/1402418239342120960/ea86f6c52576847a7cb81f1c1faa18a3.png?size=256";
+    if (gameName == "Apex Legends") return "https://cdn.discordapp.com/app-icons/542075586886107149/91fac0600c5b6527c1aea95a93c6a8e0.png?size=256";
+    if (gameName == "GTA V" || gameName == "FiveM") return "https://cdn.discordapp.com/app-icons/1402418714716143646/b77111108195cd5e4dd2011dd39bf67d.png?size=256";
+    if (gameName == "Rocket League") return "https://cdn.discordapp.com/app-icons/356877880938070016/a74899a5190c48a3e6ce9f8d2eaff348.png?size=256";
+    if (gameName == "Overwatch 2") return "https://cdn.discordapp.com/app-icons/356875221078245376/a60bb76ba4d4acafbd4cb9aad6e61739.png?size=256";
+    if (gameName == "Dota 2") return "https://cdn.discordapp.com/app-icons/356875988589740042/6b4b3fa4c83555d3008de69d33a60588.png?size=256";
+    if (gameName == "PUBG") return "https://cdn.discordapp.com/app-icons/1402418717781921935/9d616d0c960ff87c3bc6beb9475362f5.png?size=256";
+    if (gameName == "Rainbow Six Siege") return "https://cdn.discordapp.com/app-icons/356876590342340608/01125e693db476e6f83f7d9769080fd0.png?size=256";
+    return kAppIconUrl;
+}
+
 } // namespace
 
 DiscordRpc::~DiscordRpc() {
@@ -348,19 +366,39 @@ void DiscordRpc::ThreadMain() {
             char body[1536] = {};
             if (!gameName.empty()) {
                 std::string details = "Clipping " + gameName;
-                snprintf(body, sizeof(body),
-                    "{\"cmd\":\"SET_ACTIVITY\",\"args\":{\"pid\":%lu,\"activity\":{"
-                    "\"details\":\"%s\","
-                    "\"state\":\"with Anlık Klip\","
-                    "\"timestamps\":{\"start\":%lld},"
-                    "\"assets\":{\"large_image\":\"%s\",\"large_text\":\"Anlık Klip\"},"
-                    "\"instance\":false}},"
-                    "\"nonce\":\"%llu\"}",
-                    static_cast<unsigned long>(GetCurrentProcessId()),
-                    JsonEscape(details).c_str(),
-                    static_cast<long long>(sessionStartEpoch),
-                    kAppIconUrl,
-                    static_cast<unsigned long long>(nonceCounter++));
+                const char* largeImg = GameIconUrl(gameName);
+                if (strcmp(largeImg, kAppIconUrl) != 0) {
+                    snprintf(body, sizeof(body),
+                        "{\"cmd\":\"SET_ACTIVITY\",\"args\":{\"pid\":%lu,\"activity\":{"
+                        "\"details\":\"%s\","
+                        "\"state\":\"with Anlık Klip\","
+                        "\"timestamps\":{\"start\":%lld},"
+                        "\"assets\":{\"large_image\":\"%s\",\"large_text\":\"%s\","
+                        "\"small_image\":\"%s\",\"small_text\":\"Anlık Klip\"},"
+                        "\"instance\":false}},"
+                        "\"nonce\":\"%llu\"}",
+                        static_cast<unsigned long>(GetCurrentProcessId()),
+                        JsonEscape(details).c_str(),
+                        static_cast<long long>(sessionStartEpoch),
+                        largeImg,
+                        JsonEscape(gameName).c_str(),
+                        kAppIconUrl,
+                        static_cast<unsigned long long>(nonceCounter++));
+                } else {
+                    snprintf(body, sizeof(body),
+                        "{\"cmd\":\"SET_ACTIVITY\",\"args\":{\"pid\":%lu,\"activity\":{"
+                        "\"details\":\"%s\","
+                        "\"state\":\"with Anlık Klip\","
+                        "\"timestamps\":{\"start\":%lld},"
+                        "\"assets\":{\"large_image\":\"%s\",\"large_text\":\"Anlık Klip\"},"
+                        "\"instance\":false}},"
+                        "\"nonce\":\"%llu\"}",
+                        static_cast<unsigned long>(GetCurrentProcessId()),
+                        JsonEscape(details).c_str(),
+                        static_cast<long long>(sessionStartEpoch),
+                        kAppIconUrl,
+                        static_cast<unsigned long long>(nonceCounter++));
+                }
             } else {
                 snprintf(body, sizeof(body),
                     "{\"cmd\":\"SET_ACTIVITY\",\"args\":{\"pid\":%lu,\"activity\":{"
