@@ -100,6 +100,12 @@ cd android
 
 ---
 
+## İletişim ve Destek
+
+Herhangi bir sorun veya öneriniz varsa: **Discord:** `aphelioxe`
+
+---
+
 ## Lisans
 
 Bu proje [MIT Lisansı](LICENSE) altında lisanslanmıştır.
