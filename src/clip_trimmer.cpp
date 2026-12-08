@@ -1508,6 +1508,10 @@ bool RunEditMp4ClipAttempt(const EditEncodeParams& ep, std::atomic<bool>* cancel
             VARIANT v;
             VariantInit(&v);
             v.vt = VT_UI4;
+            v.ulVal = eAVEncCommonRateControlMode_CBR;
+            encCodec->SetValue(&CODECAPI_AVEncCommonRateControlMode, &v);
+            v.ulVal = ep.outBr;
+            encCodec->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v);
             v.ulVal = std::max<uint32_t>(1u, outFpsN / outFpsD);
             encCodec->SetValue(&CODECAPI_AVEncMPVGOPSize, &v);
             v.ulVal = 0;
@@ -3031,7 +3035,7 @@ bool EditMp4Clip(const ClipEditSpec& spec, std::string& outError,
         outBr = std::min<uint32_t>(24000000u, static_cast<uint32_t>(outBr * 1.25));
     }
     if (isDiscordExport) {
-        const double targetBits = static_cast<double>(spec.targetSizeMb) * 8.0 * 1024.0 * 1024.0 * 0.88;
+        const double targetBits = static_cast<double>(spec.targetSizeMb) * 8.0 * 1024.0 * 1024.0 * 0.91;
         const double audioBits = anyAudio ? (96000.0 * totalOutDurSec) : 0.0;
         double vBpsD = (targetBits - audioBits) / totalOutDurSec;
         uint32_t vBps = static_cast<uint32_t>(std::max(450000.0, std::min(12000000.0, vBpsD)));
