@@ -2802,10 +2802,10 @@ void MainWindow::PaintWindow(HDC targetDc) {
                 addBtnPx(BTN_TRIM_REPLACE, S(692), row1Y, S(118), S(30), L"Ana Klip Yap", Gc(13, 148, 136), Gc(20, 184, 166), Gc(94, 234, 212), validSpan);
                 addBtnPx(BTN_TRIM_CANCEL, S(816), row1Y, S(70), S(30), L"İptal", Gc(32, 39, 53), Gc(44, 54, 72), Gc(56, 68, 90), !trimBusy_);
                 addBtnPx(BTN_EDIT_DISCORD10, S(254), row2Y, S(126), S(28), L"Discord ≤10 MB", Gc(88, 101, 242), Gc(104, 117, 248), Gc(165, 180, 252), validSpan);
-                addBtnPx(BTN_EDIT_DISCORD25, S(386), row2Y, S(126), S(28), L"Discord ≤25 MB", Gc(67, 56, 202), Gc(79, 70, 229), Gc(165, 180, 252), validSpan);
+                addBtnPx(BTN_EDIT_DISCORD20, S(386), row2Y, S(126), S(28), L"Discord ≤20 MB", Gc(67, 56, 202), Gc(79, 70, 229), Gc(165, 180, 252), validSpan);
                 g.DrawString(trimBusy_
                     ? footerMsg_.c_str()
-                    : L"İpucu: Seçili kesiti veya tüm klibi tek tıkla 10/25 MB Discord ya da 9:16 Dikey çıkarın.",
+                    : L"İpucu: Seçili kesiti veya tüm klibi tek tıkla 10/20 MB Discord ya da 9:16 Dikey çıkarın.",
                     -1, &fSmall, Gdiplus::RectF((float)S(520), (float)row2Y, (float)std::max(S(240), cw - S(546)), (float)S(48)), &sfLeft, &brMuted);
             } else {
                 addBtnPx(BTN_PLY_EXTERNAL, cw - S(178), ch - S(54), S(144), S(30), L"Dış Oynatıcıda Aç", Gc(26, 32, 44), Gc(38, 46, 64), Gc(48, 58, 78));
@@ -4238,7 +4238,7 @@ LRESULT MainWindow::OnMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                             InvalidateRect(hwnd_, nullptr, FALSE);
                             break;
                         case BTN_EDIT_DISCORD10: StartTrimAsync(false, 10); break;
-                        case BTN_EDIT_DISCORD25: StartTrimAsync(false, 25); break;
+                        case BTN_EDIT_DISCORD20: StartTrimAsync(false, 20); break;
                         case BTN_TRIM_SAVE_COPY: StartTrimAsync(false, 0); break;
                         case BTN_TRIM_REPLACE: StartTrimAsync(true); break;
                         case BTN_TRIM_CANCEL:

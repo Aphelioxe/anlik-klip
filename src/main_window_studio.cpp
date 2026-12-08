@@ -2882,7 +2882,7 @@ void MainWindow::PaintMontajLanding(void* gPtr, int cw, int ch) {
         Gdiplus::RectF((float)S(332), (float)(heroY + S(13)), (float)std::max(S(260), bodyW - S(340)), (float)S(26)), &sfLeft, &brText);
     g.DrawString(L"Soldan klip seçin  •  Alt kanaldan sesleri ayarlayın  •  İstediğiniz saniyeye MP3 müzik koyun", -1, &fSub,
         Gdiplus::RectF((float)S(258), (float)(heroY + S(46)), (float)std::max(S(300), bodyW - S(270)), (float)S(22)), &sfLeft, &brCyanTxt);
-    g.DrawString(L"Böl / Kes  •  Süre Kırpma  •  Hız (0.5x-2x)  •  Karartma Geçişi  •  9:16 Dikey  •  Discord ≤10/25 MB", -1, &fSmall,
+    g.DrawString(L"Böl / Kes  •  Süre Kırpma  •  Hız (0.5x-2x)  •  Karartma Geçişi  •  9:16 Dikey  •  Discord ≤10/20 MB", -1, &fSmall,
         Gdiplus::RectF((float)S(258), (float)(heroY + S(70)), (float)std::max(S(300), bodyW - S(270)), (float)S(20)), &sfLeft, &brMuted);
 
     addBtnPx(ui::BTN_MNT_OPEN_STUDIO, S(242) + bodyW - S(218), heroY + S(29), S(200), S(46),
@@ -3201,7 +3201,7 @@ void MainWindow::PaintStudio(HDC dstDc, int cw, int ch) {
             studioFade_ ? Gc(96, 165, 250) : Gc(54, 70, 102), !trimBusy_, true);
 
         const wchar_t* tgtLbl = (studioTargetMb_ == 10) ? L"Discord ≤10 MB"
-                              : (studioTargetMb_ == 25 ? L"Discord ≤25 MB" : L"Tam Kalite");
+                              : (studioTargetMb_ == 20 ? L"Discord ≤20 MB" : L"Tam Kalite");
         addBtnPx(ui::BTN_STU_TARGET, midX + S(240), S(9), S(122), S(30), tgtLbl,
             studioTargetMb_ > 0 ? Gc(79, 70, 229) : Gc(24, 31, 48),
             studioTargetMb_ > 0 ? Gc(99, 102, 241) : Gc(36, 46, 70),
@@ -5308,7 +5308,7 @@ bool MainWindow::OnStudioButtonClick(int target) {
         case ui::BTN_STU_TARGET:
             if (!trimBusy_) {
                 if (studioTargetMb_ == 0) studioTargetMb_ = 10;
-                else if (studioTargetMb_ == 10) studioTargetMb_ = 25;
+                else if (studioTargetMb_ == 10) studioTargetMb_ = 20;
                 else studioTargetMb_ = 0;
                 InvalidateRect(hwnd_, nullptr, FALSE);
             }

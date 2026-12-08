@@ -52,7 +52,7 @@ Arka planda minimal RAM ve CPU kullanımıyla sürekli döngüsel tampon tutar; 
 - **Geniş ölçekli gezinme:** Zaman çizelgesinde `60+` dakikaya kadar uzaklaştırma (`Ctrl + Tekerlek` veya yakınlaştır/uzaklaştır/sığdır butonları) ve klipleri sürükleyerek aralarına boşluk bırakma.
 - **Üst Katman (V2 / PiP) & Zamanlı Çerçeve (V1):** İki klibi aynı anda veya istenen saniyeden itibaren oynatma, sahnede köşelerden tutarak canlı boyutlandırma ve taşıma.
 - **5 Yerleştirilebilir Geçiş / Efekt:** **Beyaz Flaş**, **Zoom Darbe**, **Glitch / Sars**, **Karartma** ve **Perde Geçişi**; zaman çizelgesinde sürükleyip istenen saniyeye yerleştirilebilir (ayrıca klipler arası otomatik karartma seçeneği).
-- **Esnek çıktı:** Klip bazlı `0.5x–2.0x` hız, ayrı oyun/mikrofon seviyesi, **`16:9 Yatay`** veya **`9:16 Dikey`** *(Shorts/Reels)*, **`Tam Kalite`**, **`Discord ≤ 10 MB`** ve **`Discord ≤ 25 MB`** akıllı sıkıştırma.
+- **Esnek çıktı:** Klip bazlı `0.5x–2.0x` hız, ayrı oyun/mikrofon seviyesi, **`16:9 Yatay`** veya **`9:16 Dikey`** *(Shorts/Reels)*, **`Tam Kalite`**, **`Discord ≤ 10 MB`** ve **`Discord ≤ 20 MB`** akıllı sıkıştırma.
 
 ### Telefon Aktarımı (Yerel Wi-Fi + Android APK)
 - **Kapalıyken 0 yük:** Telefon aktarımı Ayarlar'dan açılmadıkça ağ dinlemesi yapmaz ve ek bellek tüketmez.
