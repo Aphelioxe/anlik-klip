@@ -368,6 +368,7 @@ MainWindow::MainWindow(HINSTANCE hInst, RecorderApp& app, HotkeyEngine& hotkeys,
     : hInst_(hInst), app_(app), hotkeys_(hotkeys), cb_(std::move(cb)) {}
 
 MainWindow::~MainWindow() {
+    updater_.Stop();
     StopTrimWorker();
     StopUploadWorker();
     CloseStudio();
@@ -463,6 +464,7 @@ bool MainWindow::Create(int initialTab) {
 
     openAnimStartMs_ = GetTickCount64();
     ShowWindow(hwnd_, SW_SHOWNORMAL);
+    updater_.CheckAsync(hwnd_, ui::WM_MW_UPDATE_STATE);
     UpdateWindow(hwnd_);
     SetForegroundWindow(hwnd_);
     SetTimer(hwnd_, TIMER_UI_ANIM_ID, 10, nullptr);
@@ -2409,6 +2411,28 @@ void MainWindow::PaintWindow(HDC targetDc) {
             Gc(0, 0, 0, 0), Gc(34, 45, 70, 140),
             Gc(0, 0, 0, 0), true, false);
 
+        if (updateAvailable_) {
+            wchar_t updLbl[64] = {};
+            if (updateDownloading_) {
+                swprintf(updLbl, 64, L"Güncelleniyor... %%%d", updatePct_);
+            } else {
+                swprintf(updLbl, 64, L"↻  Yeniden Başlat ve Güncelle");
+            }
+            RECT urc{ S(16), S(254), S(16 + 188), S(254 + 36) };
+            bool uEnabled = !updateDownloading_;
+            customButtons_.push_back({ BTN_SIDE_UPDATE, urc, uEnabled });
+            bool uHov = uEnabled && (hoverBtnId_ == BTN_SIDE_UPDATE);
+            bool uPrs = uEnabled && (pressedBtnId_ == BTN_SIDE_UPDATE);
+            Gdiplus::Color uCol = !uEnabled ? Gc(22, 101, 52)
+                                           : (uPrs || uHov ? Gc(34, 197, 94) : Gc(22, 163, 74));
+            FillRoundRect(g, (float)urc.left, (float)urc.top, (float)S(188), (float)S(36), (float)S(9), uCol);
+            StrokeRoundRect(g, (float)urc.left, (float)urc.top, (float)S(188), (float)S(36), (float)S(9), Gc(134, 239, 172, 170));
+            Gdiplus::SolidBrush uTb(Gc(245, 252, 248));
+            g.DrawString(updLbl, -1, &fSmall,
+                Gdiplus::RectF((float)urc.left, (float)urc.top, (float)S(188), (float)S(36)),
+                &sfCenter, &uTb);
+        }
+
         // Telemetry card & quick controls anchored cleanly to bottom of sidebar
         const int sideAnchorY = std::max(0, (ch - S(620)));
         const int telY = S(358) + sideAnchorY;
@@ -4123,6 +4147,15 @@ LRESULT MainWindow::OnMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                             if (cb_.onToggleMicMuteRequested) cb_.onToggleMicMuteRequested();
                             SendMessageW(chkMicMute_, BM_SETCHECK, app_.Config().micMuted ? BST_CHECKED : BST_UNCHECKED, 0);
                             break;
+                        case BTN_SIDE_UPDATE:
+                            if (updateAvailable_ && !updateDownloading_) {
+                                updateDownloading_ = true;
+                                updatePct_ = 0;
+                                SetFooterMessage(L"Güncelleme indiriliyor, ayarlarınız korunacak...");
+                                updater_.StartInstallAndRestart(hwnd_, ui::WM_MW_UPDATE_STATE);
+                                InvalidateRect(hwnd_, nullptr, FALSE);
+                            }
+                            break;
                         case BTN_TOP_FAV_FILTER:
                             favOnly_ = !favOnly_;
                             RebuildFilteredView();
@@ -4313,6 +4346,23 @@ LRESULT MainWindow::OnMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                     DeleteObject(tm->hBmp);
                 }
                 delete tm;
+            }
+            return 0;
+        }
+
+        case ui::WM_MW_UPDATE_STATE: {
+            if (wParam == 1) {
+                updateAvailable_ = true;
+                InvalidateRect(hwnd_, nullptr, FALSE);
+            } else if (wParam == 2) {
+                updatePct_ = static_cast<int>(lParam);
+                InvalidateRect(hwnd_, nullptr, FALSE);
+            } else if (wParam == 3) {
+                PostQuitMessage(0);
+            } else if (wParam == 4) {
+                updateDownloading_ = false;
+                SetFooterMessage(L"Güncelleme hatası: " + updater_.LastError());
+                InvalidateRect(hwnd_, nullptr, FALSE);
             }
             return 0;
         }

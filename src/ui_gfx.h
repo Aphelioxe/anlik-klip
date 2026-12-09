@@ -30,6 +30,7 @@ inline constexpr UINT WM_MW_SCRUB_READY          = WM_APP + 27;
 inline constexpr UINT WM_MW_STUDIO_VIDEO_EV      = WM_APP + 28;
 inline constexpr UINT WM_MW_STUDIO_AUDIO_EV      = WM_APP + 29;
 inline constexpr UINT WM_MW_STUDIO_WAVE_READY    = WM_APP + 30;
+inline constexpr UINT WM_MW_UPDATE_STATE         = WM_APP + 31;
 
 struct TrimDoneMsg {
     bool ok = false;
@@ -46,6 +47,7 @@ enum CustomBtnId {
     BTN_SIDE_SAVE,
     BTN_SIDE_TOGGLE,
     BTN_SIDE_MIC,
+    BTN_SIDE_UPDATE,
     BTN_TOP_FAV_FILTER,
     BTN_TOP_CLEAR_SEARCH,
     BTN_TOP_FOLDER,

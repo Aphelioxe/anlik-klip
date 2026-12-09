@@ -2,6 +2,7 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include "app_updater.h"
 #include "clip_library.h"
 #include "clip_trimmer.h"
 #include "recorder_app.h"
@@ -223,6 +224,11 @@ private:
     bool hoverSeekActive_ = false;
     int hoverSeekX_ = 0;
     double hoverSeekSec_ = -1.0;
+
+    AppUpdater updater_;
+    bool updateAvailable_ = false;
+    bool updateDownloading_ = false;
+    int updatePct_ = 0;
     HBITMAP hoverScrubBmp_ = nullptr;
     double hoverScrubBmpSec_ = -1.0;
     std::thread hoverScrubThread_;
