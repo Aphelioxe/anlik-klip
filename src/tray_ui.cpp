@@ -478,7 +478,7 @@ void TrayUI::TriggerSaveClip(int secondsOverride) {
         }
     });
     if (started && app_.Config().soundNotify) {
-        PlayClipChime();
+        PlayClipChime(app_.Config().soundPreset, app_.Config().soundVolumePct);
     }
     UpdateTrayIcon();
 }

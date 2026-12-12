@@ -31,6 +31,8 @@ struct AppConfig {
 
     std::wstring outputDir;
     bool soundNotify = true;
+    int soundPreset = 0;       // 0..4
+    int soundVolumePct = 100;  // 0..200%
     bool startMinimized = true;
 
     bool mobileSyncEnabled = false;

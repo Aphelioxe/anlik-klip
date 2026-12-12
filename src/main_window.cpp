@@ -75,6 +75,7 @@ enum NativeCtrlId {
     ID_BTN_OPEN_DIR,
     ID_CHK_SOUND,
     ID_BTN_TEST_SOUND,
+    ID_TRK_SOUND_VOL,
     ID_CHK_AUTOSTART,
     ID_CHK_MOBILE_SYNC,
     ID_BTN_MOBILE_QR,
@@ -744,8 +745,13 @@ void MainWindow::CreateControls() {
     btnBrowseDir_ = make(L"BUTTON", L"Seç...", BS_OWNERDRAW | WS_TABSTOP, 732, 392, 72, 26, ID_BTN_BROWSE_DIR);
     btnOpenDir_ = make(L"BUTTON", L"Aç", BS_OWNERDRAW | WS_TABSTOP, 810, 392, 72, 26, ID_BTN_OPEN_DIR);
 
-    chkSound_ = makeChk(L"Klip alınca \"çıng\" bildirim sesi çal", 258, 432, 246, 22, ID_CHK_SOUND);
+    chkSound_ = makeChk(L"Klip alınca bildirim sesi çal", 258, 432, 246, 22, ID_CHK_SOUND);
     btnTestSound_ = make(L"BUTTON", L"Sesi Test Et", BS_OWNERDRAW | WS_TABSTOP, 512, 429, 98, 26, ID_BTN_TEST_SOUND);
+    makeLbl(L"Bildirim Sesi:", 258, 495, 88, 20);
+    makeLbl(L"Ses:", 516, 495, 34, 20);
+    trkSoundVol_ = make(TRACKBAR_CLASSW, L"", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, 552, 492, 140, 26, ID_TRK_SOUND_VOL);
+    SendMessageW(trkSoundVol_, TBM_SETRANGE, TRUE, MAKELPARAM(0, 200));
+    lblSoundVol_ = make(L"STATIC", L"%100", SS_RIGHT, 694, 495, 44, 20);
     chkAutoStart_ = makeChk(L"Windows açılışında arka planda başlat", 258, 466, 290, 22, ID_CHK_AUTOSTART);
     chkMobileSync_ = makeChk(L"Telefon Aktarımı (Wi-Fi)", 620, 432, 148, 22, ID_CHK_MOBILE_SYNC);
     btnShowQr_ = make(L"BUTTON", L"QR Kod / Bağlan", BS_OWNERDRAW | WS_TABSTOP, 772, 429, 110, 26, ID_BTN_MOBILE_QR);
@@ -845,6 +851,12 @@ void MainWindow::LoadSettingsControls() {
 
     SetWindowTextW(edtOutDir_, cfg.outputDir.c_str());
     SendMessageW(chkSound_, BM_SETCHECK, cfg.soundNotify ? BST_CHECKED : BST_UNCHECKED, 0);
+    if (trkSoundVol_) SendMessageW(trkSoundVol_, TBM_SETPOS, TRUE, cfg.soundVolumePct);
+    if (lblSoundVol_) {
+        wchar_t svBuf[16] = {};
+        swprintf(svBuf, 16, L"%%%d", cfg.soundVolumePct);
+        SetWindowTextW(lblSoundVol_, svBuf);
+    }
     SendMessageW(chkAutoStart_, BM_SETCHECK, IsAutoStartEnabled() ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(chkMobileSync_, BM_SETCHECK, cfg.mobileSyncEnabled ? BST_CHECKED : BST_UNCHECKED, 0);
 }
@@ -889,6 +901,7 @@ void MainWindow::ReadSettingsControls(AppConfig& out) {
     if (wcslen(dirBuf) > 0) out.outputDir = dirBuf;
 
     out.soundNotify = (SendMessageW(chkSound_, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    if (trkSoundVol_) out.soundVolumePct = static_cast<int>(SendMessageW(trkSoundVol_, TBM_GETPOS, 0, 0));
     out.mobileSyncEnabled = (SendMessageW(chkMobileSync_, BM_GETCHECK, 0, 0) == BST_CHECKED);
 }
 
@@ -3276,6 +3289,9 @@ void MainWindow::PaintWindow(HDC targetDc) {
 
             {
                 const AppConfig& mc = app_.Config();
+                addBtnPx(BTN_SET_SOUND_PRESET, S(352) + sox, S(492), S(152), S(26),
+                    GetClipSoundName(mc.soundPreset),
+                    Gc(24, 31, 48), Gc(36, 46, 68), Gc(54, 70, 102));
                 if (app_.IsMobileSyncRunning()) {
                     wchar_t mobTxt[160] = {};
                     swprintf(mobTxt, 160, L"Wi-Fi Aktif: %ls:%d  •  PIN: %ls",
@@ -3755,7 +3771,7 @@ LRESULT MainWindow::OnMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_NOTIFY: {
             const auto* nm = reinterpret_cast<const NMHDR*>(lParam);
             if (nm && nm->code == NM_CUSTOMDRAW &&
-                (nm->hwndFrom == trkGameVol_ || nm->hwndFrom == trkMicVol_ || nm->hwndFrom == trkMicGate_)) {
+                (nm->hwndFrom == trkGameVol_ || nm->hwndFrom == trkMicVol_ || nm->hwndFrom == trkMicGate_ || nm->hwndFrom == trkSoundVol_)) {
                 const auto* cd = reinterpret_cast<const NMCUSTOMDRAW*>(lParam);
                 if (cd->dwDrawStage == CDDS_PREPAINT) {
                     return CDRF_NOTIFYITEMDRAW;
@@ -4237,6 +4253,14 @@ LRESULT MainWindow::OnMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                         case BTN_CLIP_RENAME: RenameSelected(); break;
                         case BTN_CLIP_REVEAL: RevealSelected(); break;
                         case BTN_CLIP_DELETE: DeleteSelected(); break;
+                        case BTN_SET_SOUND_PRESET: {
+                            AppConfig cfg = app_.Config();
+                            cfg.soundPreset = (cfg.soundPreset + 1) % kClipSoundCount;
+                            if (cb_.onConfigApplied) cb_.onConfigApplied(cfg);
+                            PlayClipChime(cfg.soundPreset, cfg.soundVolumePct);
+                            InvalidateRect(hwnd_, nullptr, FALSE);
+                            break;
+                        }
                         case BTN_SET_720P:
                         case BTN_SET_1080P: {
                             AppConfig cfg = app_.Config();
@@ -4435,18 +4459,21 @@ LRESULT MainWindow::OnMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_HSCROLL: {
             HWND src = reinterpret_cast<HWND>(lParam);
-            if (src == trkGameVol_ || src == trkMicVol_ || src == trkMicGate_) {
+            if (src == trkGameVol_ || src == trkMicVol_ || src == trkMicGate_ || src == trkSoundVol_) {
                 int gv = static_cast<int>(SendMessageW(trkGameVol_, TBM_GETPOS, 0, 0));
                 int mv = static_cast<int>(SendMessageW(trkMicVol_, TBM_GETPOS, 0, 0));
                 int gdb = static_cast<int>(SendMessageW(trkMicGate_, TBM_GETPOS, 0, 0));
+                int sv = trkSoundVol_ ? static_cast<int>(SendMessageW(trkSoundVol_, TBM_GETPOS, 0, 0)) : app_.Config().soundVolumePct;
                 wchar_t buf[16] = {};
                 swprintf(buf, 16, L"%%%d", gv); SetWindowTextW(lblGameVol_, buf);
                 swprintf(buf, 16, L"%%%d", mv); SetWindowTextW(lblMicVol_, buf);
                 swprintf(buf, 16, L"%d dB", gdb); SetWindowTextW(lblMicGate_, buf);
+                if (lblSoundVol_) { swprintf(buf, 16, L"%%%d", sv); SetWindowTextW(lblSoundVol_, buf); }
                 AppConfig cfg = app_.Config();
                 cfg.gameVolumePct = gv;
                 cfg.micVolumePct = mv;
                 cfg.micGateThresholdDb = gdb;
+                cfg.soundVolumePct = sv;
                 if (cb_.onConfigApplied) cb_.onConfigApplied(cfg);
             }
             return 0;
@@ -4552,7 +4579,7 @@ LRESULT MainWindow::OnMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                     break;
                 }
                 case ID_BTN_TEST_SOUND:
-                    PlayClipChime();
+                    PlayClipChime(app_.Config().soundPreset, app_.Config().soundVolumePct);
                     break;
                 case ID_CHK_MOBILE_SYNC: {
                     AppConfig cfg = app_.Config();

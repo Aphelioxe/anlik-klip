@@ -64,6 +64,7 @@ enum CustomBtnId {
     BTN_SET_720P,
     BTN_SET_1080P,
     BTN_SET_CHECK_UPDATE,
+    BTN_SET_SOUND_PRESET,
 
     // Player & Trim controls
     BTN_PLY_BACK = 50,

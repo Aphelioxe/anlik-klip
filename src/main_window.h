@@ -518,6 +518,8 @@ private:
     HWND btnOpenDir_ = nullptr;
     HWND chkSound_ = nullptr;
     HWND btnTestSound_ = nullptr;
+    HWND trkSoundVol_ = nullptr;
+    HWND lblSoundVol_ = nullptr;
     HWND chkAutoStart_ = nullptr;
     HWND chkMobileSync_ = nullptr;
     HWND btnShowQr_ = nullptr;
