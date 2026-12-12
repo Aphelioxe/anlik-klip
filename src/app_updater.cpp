@@ -308,35 +308,6 @@ bool HttpDownloadFile(const wchar_t* url, const std::wstring& dstPath,
     return ok;
 }
 
-std::wstring Base64EncodeUtf16Le(const std::wstring& s) {
-    const BYTE* data = reinterpret_cast<const BYTE*>(s.data());
-    const size_t len = s.size() * sizeof(wchar_t);
-    static constexpr wchar_t kTbl[] =
-        L"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    std::wstring out;
-    out.reserve(((len + 2) / 3) * 4);
-    for (size_t i = 0; i < len; i += 3) {
-        uint32_t b = static_cast<uint32_t>(data[i]) << 16;
-        if (i + 1 < len) b |= static_cast<uint32_t>(data[i + 1]) << 8;
-        if (i + 2 < len) b |= static_cast<uint32_t>(data[i + 2]);
-        out.push_back(kTbl[(b >> 18) & 0x3F]);
-        out.push_back(kTbl[(b >> 12) & 0x3F]);
-        out.push_back((i + 1 < len) ? kTbl[(b >> 6) & 0x3F] : L'=');
-        out.push_back((i + 2 < len) ? kTbl[b & 0x3F] : L'=');
-    }
-    return out;
-}
-
-std::wstring EscapePsSingleQuote(const std::wstring& s) {
-    std::wstring out;
-    out.reserve(s.size() + 8);
-    for (wchar_t c : s) {
-        if (c == L'\'') out += L"''";
-        else out.push_back(c);
-    }
-    return out;
-}
-
 } // namespace
 
 AppUpdater::~AppUpdater() {
@@ -460,36 +431,20 @@ void AppUpdater::StartInstallAndRestart(HWND targetHwnd, UINT msgId) {
         std::wstring exeDir = curExe;
         size_t sl = exeDir.find_last_of(L"\\/");
         if (sl != std::wstring::npos) exeDir.resize(sl);
-        std::wstring ps =
-            L"Wait-Process -Id " + std::to_wstring(pid) + L" -Timeout 20 -ErrorAction SilentlyContinue; "
-            L"for ($i=0; $i -lt 40; $i++) { "
-            L"try { Move-Item -LiteralPath '" + EscapePsSingleQuote(updExe) +
-            L"' -Destination '" + EscapePsSingleQuote(curExe) + L"' -Force -ErrorAction Stop; break } "
-            L"catch { Start-Sleep -Milliseconds 200 } }; "
-            L"$lnk = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Anlık Klip.lnk'; "
-            L"if (Test-Path $lnk) { try { $s=(New-Object -ComObject WScript.Shell).CreateShortcut($lnk); "
-            L"$s.TargetPath='" + EscapePsSingleQuote(curExe) + L"'; "
-            L"$s.WorkingDirectory='" + EscapePsSingleQuote(exeDir) + L"'; "
-            L"$s.IconLocation='" + EscapePsSingleQuote(curExe) + L",0'; $s.Save() } catch {} }; "
-            L"Start-Process -FilePath '" + EscapePsSingleQuote(curExe) +
-            L"' -WorkingDirectory '" + EscapePsSingleQuote(exeDir) + L"' -ArgumentList '--restarted'";
 
-        wchar_t sysDir[MAX_PATH] = {};
-        GetSystemDirectoryW(sysDir, MAX_PATH);
-        std::wstring psExe = std::wstring(sysDir) + L"\\WindowsPowerShell\\v1.0\\powershell.exe";
-        std::wstring cmdLine = L"\"" + psExe + L"\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand " +
-            Base64EncodeUtf16Le(ps);
+        // Clean native self-updater: launch the verified .update binary directly with --apply-update
+        // (no PowerShell, no cmd.exe, no EncodedCommand, no ExecutionPolicy Bypass).
+        std::wstring cmdLine = L"\"" + updExe + L"\" --apply-update " + std::to_wstring(pid) +
+            L" \"" + curExe + L"\"";
 
         STARTUPINFOW si{};
         si.cb = sizeof(si);
-        si.dwFlags = STARTF_USESHOWWINDOW;
-        si.wShowWindow = SW_HIDE;
         PROCESS_INFORMATION pi{};
         std::vector<wchar_t> cmdBuf(cmdLine.begin(), cmdLine.end());
         cmdBuf.push_back(L'\0');
 
-        if (!CreateProcessW(psExe.c_str(), cmdBuf.data(), nullptr, nullptr, FALSE,
-            CREATE_NO_WINDOW, nullptr, exeDir.c_str(), &si, &pi)) {
+        if (!CreateProcessW(updExe.c_str(), cmdBuf.data(), nullptr, nullptr, FALSE,
+            0, nullptr, exeDir.c_str(), &si, &pi)) {
             DeleteFileW(updExe.c_str());
             fail(L"Yeniden başlatıcı başlatılamadı.");
             return;

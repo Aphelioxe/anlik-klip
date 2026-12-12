@@ -7,6 +7,7 @@
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <cstring>
+#include <vector>
 
 namespace {
 
@@ -57,10 +58,107 @@ void EnsureDesktopShortcutOnce() {
     }
 }
 
+int RunSelfUpdateIfRequested(PWSTR cmdLine) {
+    if (!cmdLine) return -1;
+    const wchar_t* tag = wcsstr(cmdLine, L"--apply-update");
+    if (!tag) return -1;
+    const wchar_t* p = tag + wcslen(L"--apply-update");
+    while (*p == L' ' || *p == L'\t') ++p;
+    DWORD waitPid = 0;
+    while (*p >= L'0' && *p <= L'9') {
+        waitPid = waitPid * 10 + static_cast<DWORD>(*p - L'0');
+        ++p;
+    }
+    while (*p == L' ' || *p == L'\t') ++p;
+    std::wstring targetExe;
+    if (*p == L'"') {
+        ++p;
+        while (*p && *p != L'"') targetExe.push_back(*p++);
+    } else {
+        while (*p && *p != L' ' && *p != L'\t') targetExe.push_back(*p++);
+    }
+    if (targetExe.empty()) return 1;
+
+    if (waitPid != 0) {
+        HANDLE hOld = OpenProcess(SYNCHRONIZE, FALSE, waitPid);
+        if (hOld) {
+            WaitForSingleObject(hOld, 15000);
+            CloseHandle(hOld);
+        }
+    }
+
+    wchar_t selfPath[MAX_PATH] = {};
+    if (!GetModuleFileNameW(nullptr, selfPath, MAX_PATH)) return 1;
+
+    bool copied = false;
+    for (int i = 0; i < 40; ++i) {
+        if (CopyFileW(selfPath, targetExe.c_str(), FALSE)) {
+            copied = true;
+            break;
+        }
+        Sleep(150);
+    }
+    if (!copied) return 1;
+
+    // Refresh desktop shortcut cleanly via COM (no PowerShell)
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    PWSTR deskDir = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Desktop, 0, nullptr, &deskDir)) && deskDir) {
+        std::wstring lnkPath = std::wstring(deskDir) + L"\\Anlık Klip.lnk";
+        CoTaskMemFree(deskDir);
+        if (GetFileAttributesW(lnkPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            std::wstring exeDir = targetExe;
+            size_t sl = exeDir.find_last_of(L"\\/");
+            if (sl != std::wstring::npos) exeDir.resize(sl);
+            ComPtr<IShellLinkW> psl;
+            if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_IShellLinkW, psl.PutVoid())) && psl) {
+                psl->SetPath(targetExe.c_str());
+                psl->SetWorkingDirectory(exeDir.c_str());
+                psl->SetIconLocation(targetExe.c_str(), 0);
+                psl->SetDescription(L"Anlık Klip - Oyun Klip Kaydedici");
+                ComPtr<IPersistFile> ppf;
+                if (SUCCEEDED(psl->QueryInterface(IID_IPersistFile, ppf.PutVoid())) && ppf) {
+                    ppf->Save(lnkPath.c_str(), TRUE);
+                }
+            }
+        }
+    }
+    CoUninitialize();
+
+    std::wstring exeDir = targetExe;
+    size_t sl = exeDir.find_last_of(L"\\/");
+    if (sl != std::wstring::npos) exeDir.resize(sl);
+    std::wstring launchCmd = L"\"" + targetExe + L"\" --restarted";
+    std::vector<wchar_t> cmdBuf(launchCmd.begin(), launchCmd.end());
+    cmdBuf.push_back(L'\0');
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (CreateProcessW(targetExe.c_str(), cmdBuf.data(), nullptr, nullptr, FALSE, 0, nullptr, exeDir.c_str(), &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    return 0;
+}
+
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
+    int updRc = RunSelfUpdateIfRequested(cmdLine);
+    if (updRc >= 0) return updRc;
+
     const bool isRestarted = (cmdLine && wcsstr(cmdLine, L"--restarted") != nullptr);
+    if (isRestarted) {
+        wchar_t selfPath[MAX_PATH] = {};
+        if (GetModuleFileNameW(nullptr, selfPath, MAX_PATH)) {
+            std::wstring leftover = std::wstring(selfPath) + L".update";
+            for (int i = 0; i < 10; ++i) {
+                if (GetFileAttributesW(leftover.c_str()) == INVALID_FILE_ATTRIBUTES) break;
+                if (DeleteFileW(leftover.c_str())) break;
+                Sleep(120);
+            }
+        }
+    }
     HANDLE mutex = nullptr;
     for (int attempt = 0; attempt < (isRestarted ? 25 : 1); ++attempt) {
         mutex = CreateMutexW(nullptr, FALSE, L"Local\\AnlikKlipSingleInstanceMutex");
