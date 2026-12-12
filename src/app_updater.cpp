@@ -457,15 +457,27 @@ void AppUpdater::StartInstallAndRestart(HWND targetHwnd, UINT msgId) {
         }
 
         const DWORD pid = GetCurrentProcessId();
+        std::wstring exeDir = curExe;
+        size_t sl = exeDir.find_last_of(L"\\/");
+        if (sl != std::wstring::npos) exeDir.resize(sl);
         std::wstring ps =
             L"Wait-Process -Id " + std::to_wstring(pid) + L" -Timeout 20 -ErrorAction SilentlyContinue; "
             L"for ($i=0; $i -lt 40; $i++) { "
             L"try { Move-Item -LiteralPath '" + EscapePsSingleQuote(updExe) +
             L"' -Destination '" + EscapePsSingleQuote(curExe) + L"' -Force -ErrorAction Stop; break } "
             L"catch { Start-Sleep -Milliseconds 200 } }; "
-            L"Start-Process -FilePath '" + EscapePsSingleQuote(curExe) + L"' -ArgumentList '--restarted'";
+            L"$lnk = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Anlık Klip.lnk'; "
+            L"if (Test-Path $lnk) { try { $s=(New-Object -ComObject WScript.Shell).CreateShortcut($lnk); "
+            L"$s.TargetPath='" + EscapePsSingleQuote(curExe) + L"'; "
+            L"$s.WorkingDirectory='" + EscapePsSingleQuote(exeDir) + L"'; "
+            L"$s.IconLocation='" + EscapePsSingleQuote(curExe) + L",0'; $s.Save() } catch {} }; "
+            L"Start-Process -FilePath '" + EscapePsSingleQuote(curExe) +
+            L"' -WorkingDirectory '" + EscapePsSingleQuote(exeDir) + L"' -ArgumentList '--restarted'";
 
-        std::wstring cmdLine = L"powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand " +
+        wchar_t sysDir[MAX_PATH] = {};
+        GetSystemDirectoryW(sysDir, MAX_PATH);
+        std::wstring psExe = std::wstring(sysDir) + L"\\WindowsPowerShell\\v1.0\\powershell.exe";
+        std::wstring cmdLine = L"\"" + psExe + L"\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand " +
             Base64EncodeUtf16Le(ps);
 
         STARTUPINFOW si{};
@@ -476,8 +488,8 @@ void AppUpdater::StartInstallAndRestart(HWND targetHwnd, UINT msgId) {
         std::vector<wchar_t> cmdBuf(cmdLine.begin(), cmdLine.end());
         cmdBuf.push_back(L'\0');
 
-        if (!CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, FALSE,
-            CREATE_NO_WINDOW | DETACHED_PROCESS, nullptr, nullptr, &si, &pi)) {
+        if (!CreateProcessW(psExe.c_str(), cmdBuf.data(), nullptr, nullptr, FALSE,
+            CREATE_NO_WINDOW, nullptr, exeDir.c_str(), &si, &pi)) {
             DeleteFileW(updExe.c_str());
             fail(L"Yeniden başlatıcı başlatılamadı.");
             return;
