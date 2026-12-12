@@ -959,6 +959,7 @@ void MainWindow::RebuildFilteredView(const std::wstring& preferPath) {
     for (size_t i = 0; i < clips_.size(); ++i) {
         const auto& c = clips_[i];
         if (favOnly_ && !c.isFavorite) continue;
+        if (!favOnly_ && c.isFavorite) continue;
         if (!qLower.empty()) {
             std::wstring nameLower = ToLowerStr(c.fileName);
             if (nameLower.find(qLower) == std::wstring::npos) continue;
@@ -2398,15 +2399,15 @@ void MainWindow::PaintWindow(HDC targetDc) {
         }
 
         // Sidebar tabs
-        wchar_t cntStr[16] = {};
-        swprintf(cntStr, 16, L"%zu", clips_.size());
-        addBtn(BTN_TAB_CLIPS, 16, 118, 188, 36, L"Kliplerim",
-            Gc(0, 0, 0, 0), Gc(34, 45, 70, 140),
-            Gc(0, 0, 0, 0), true, false, cntStr);
         size_t favCnt = 0;
         for (const auto& c : clips_) {
             if (c.isFavorite) ++favCnt;
         }
+        wchar_t cntStr[16] = {};
+        swprintf(cntStr, 16, L"%zu", clips_.size() - favCnt);
+        addBtn(BTN_TAB_CLIPS, 16, 118, 188, 36, L"Kliplerim",
+            Gc(0, 0, 0, 0), Gc(34, 45, 70, 140),
+            Gc(0, 0, 0, 0), true, false, cntStr);
         wchar_t favCntStr[16] = {};
         if (favCnt > 0) swprintf(favCntStr, 16, L"%zu", favCnt);
         addBtn(BTN_TAB_FAVS, 16, 160, 188, 36, L"Favori Kliplerim",
@@ -2852,7 +2853,7 @@ void MainWindow::PaintWindow(HDC targetDc) {
                 Gdiplus::RectF((float)S(242), (float)S(12), (float)S(160), (float)S(28)), &sfLeft, &brText);
             {
                 wchar_t totBuf[32] = {};
-                swprintf(totBuf, 32, L"%zu Klip", favOnly_ ? filteredIndices_.size() : clips_.size());
+                swprintf(totBuf, 32, L"%zu Klip", filteredIndices_.size());
                 FillRoundRect(g, (float)S(404), (float)S(16), (float)S(74), (float)S(22), (float)S(11), Gc(28, 36, 54));
                 StrokeRoundRect(g, (float)S(404), (float)S(16), (float)S(74), (float)S(22), (float)S(11), Gc(54, 70, 102));
                 Gdiplus::SolidBrush brBadge(Gc(148, 163, 184));
