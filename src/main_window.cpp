@@ -3119,12 +3119,12 @@ void MainWindow::PaintWindow(HDC targetDc) {
             g.DrawString(L"Video, ses ve kısayol değişiklikleri anında uygulanır.", -1, &fSmall,
                 Gdiplus::RectF((float)(S(242) + sox), (float)S(42), (float)S(460), (float)S(18)), &sfLeft, &brMuted);
 
-            // Update status / action button in Settings header (top-right)
+            // Update status / action button in Settings header (aligned with right edge of cards)
             {
                 const int uw = S(204);
                 const int uh = S(32);
-                const int ux = cw - S(26) - uw + sox;
-                const int uy = S(20);
+                const int ux = S(898) + sox - uw;
+                const int uy = S(22);
                 RECT urc{ ux, uy, ux + uw, uy + uh };
                 wchar_t uTxt[64] = {};
                 bool uEnabled = true;
