@@ -33,6 +33,7 @@ struct AppConfig {
     bool soundNotify = true;
     int soundPreset = 0;       // 0..4
     int soundVolumePct = 100;  // 0..200%
+    std::wstring soundCustomFile; // optional filename inside <exeDir>/sesler
     bool startMinimized = true;
 
     bool mobileSyncEnabled = false;

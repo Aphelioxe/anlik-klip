@@ -68,6 +68,7 @@ AppConfig LoadConfig(const std::wstring& iniPath) {
     cfg.soundNotify = GetPrivateProfileIntW(L"General", L"SoundNotify", 1, iniPath.c_str()) != 0;
     cfg.soundPreset = ClampInt(GetPrivateProfileIntW(L"General", L"SoundPreset", 0, iniPath.c_str()), 0, 4);
     cfg.soundVolumePct = ClampInt(GetPrivateProfileIntW(L"General", L"SoundVolumePct", 100, iniPath.c_str()), 0, 200);
+    cfg.soundCustomFile = ReadIniString(L"General", L"SoundCustomFile", L"", iniPath);
     cfg.startMinimized = GetPrivateProfileIntW(L"General", L"StartMinimized", 1, iniPath.c_str()) != 0;
 
     cfg.mobileSyncEnabled = GetPrivateProfileIntW(L"Mobile", L"Enabled", 0, iniPath.c_str()) != 0;
@@ -110,6 +111,7 @@ bool SaveConfig(const std::wstring& iniPath, const AppConfig& cfg) {
     WriteIniInt(L"General", L"SoundNotify", cfg.soundNotify ? 1 : 0, iniPath);
     WriteIniInt(L"General", L"SoundPreset", cfg.soundPreset, iniPath);
     WriteIniInt(L"General", L"SoundVolumePct", cfg.soundVolumePct, iniPath);
+    WritePrivateProfileStringW(L"General", L"SoundCustomFile", cfg.soundCustomFile.c_str(), iniPath.c_str());
     WriteIniInt(L"General", L"StartMinimized", cfg.startMinimized ? 1 : 0, iniPath);
 
     WriteIniInt(L"Mobile", L"Enabled", cfg.mobileSyncEnabled ? 1 : 0, iniPath);

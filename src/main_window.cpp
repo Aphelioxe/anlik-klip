@@ -452,6 +452,7 @@ bool MainWindow::Create(int initialTab) {
     SetLayeredWindowAttributes(hwnd_, 0, 0, LWA_ALPHA);
 
     ApplyDarkTitleBarAndControls(hwnd_);
+    DragAcceptFiles(hwnd_, TRUE);
     CreateControls();
     LoadSettingsControls();
     {
@@ -3289,9 +3290,15 @@ void MainWindow::PaintWindow(HDC targetDc) {
 
             {
                 const AppConfig& mc = app_.Config();
+                std::wstring sndLbl = !mc.soundCustomFile.empty()
+                    ? FormatCustomSoundLabel(mc.soundCustomFile)
+                    : GetClipSoundName(mc.soundPreset);
                 addBtnPx(BTN_SET_SOUND_PRESET, S(352) + sox, S(492), S(152), S(26),
-                    GetClipSoundName(mc.soundPreset),
+                    sndLbl.c_str(),
                     Gc(24, 31, 48), Gc(36, 46, 68), Gc(54, 70, 102));
+                addBtnPx(BTN_SET_ADD_SOUND, S(748) + sox, S(492), S(68), S(26),
+                    L"+ Ekle",
+                    Gc(37, 99, 235), Gc(59, 130, 246), Gc(96, 165, 250, 150));
                 if (app_.IsMobileSyncRunning()) {
                     wchar_t mobTxt[160] = {};
                     swprintf(mobTxt, 160, L"Wi-Fi Aktif: %ls:%d  •  PIN: %ls",
@@ -4255,10 +4262,57 @@ LRESULT MainWindow::OnMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                         case BTN_CLIP_DELETE: DeleteSelected(); break;
                         case BTN_SET_SOUND_PRESET: {
                             AppConfig cfg = app_.Config();
-                            cfg.soundPreset = (cfg.soundPreset + 1) % kClipSoundCount;
+                            std::vector<std::wstring> customs = ListCustomSoundFiles();
+                            if (cfg.soundCustomFile.empty()) {
+                                if (cfg.soundPreset + 1 < kClipSoundCount) {
+                                    cfg.soundPreset += 1;
+                                } else if (!customs.empty()) {
+                                    cfg.soundCustomFile = customs[0];
+                                } else {
+                                    cfg.soundPreset = 0;
+                                }
+                            } else {
+                                int curIdx = -1;
+                                for (size_t i = 0; i < customs.size(); ++i) {
+                                    if (_wcsicmp(customs[i].c_str(), cfg.soundCustomFile.c_str()) == 0) {
+                                        curIdx = static_cast<int>(i);
+                                        break;
+                                    }
+                                }
+                                if (curIdx >= 0 && curIdx + 1 < static_cast<int>(customs.size())) {
+                                    cfg.soundCustomFile = customs[static_cast<size_t>(curIdx + 1)];
+                                } else {
+                                    cfg.soundCustomFile.clear();
+                                    cfg.soundPreset = 0;
+                                }
+                            }
                             if (cb_.onConfigApplied) cb_.onConfigApplied(cfg);
-                            PlayClipChime(cfg.soundPreset, cfg.soundVolumePct);
+                            PlayClipChime(cfg.soundPreset, cfg.soundVolumePct, cfg.soundCustomFile);
                             InvalidateRect(hwnd_, nullptr, FALSE);
+                            break;
+                        }
+                        case BTN_SET_ADD_SOUND: {
+                            wchar_t fileBuf[MAX_PATH] = {};
+                            OPENFILENAMEW ofn{};
+                            ofn.lStructSize = sizeof(ofn);
+                            ofn.hwndOwner = hwnd_;
+                            ofn.lpstrFilter = L"Ses Dosyaları (*.mp3;*.wav;*.m4a;*.aac;*.flac)\0*.mp3;*.wav;*.m4a;*.aac;*.flac\0Tüm Dosyalar\0*.*\0";
+                            ofn.lpstrFile = fileBuf;
+                            ofn.nMaxFile = MAX_PATH;
+                            ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+                            if (GetOpenFileNameW(&ofn)) {
+                                std::wstring importedName, err;
+                                if (ImportCustomSoundToWav(fileBuf, importedName, err)) {
+                                    AppConfig cfg = app_.Config();
+                                    cfg.soundCustomFile = importedName;
+                                    if (cb_.onConfigApplied) cb_.onConfigApplied(cfg);
+                                    PlayClipChime(cfg.soundPreset, cfg.soundVolumePct, cfg.soundCustomFile);
+                                    SetFooterMessage(L"Özel bildirim sesi eklendi: " + FormatCustomSoundLabel(importedName));
+                                    InvalidateRect(hwnd_, nullptr, FALSE);
+                                } else {
+                                    SetFooterMessage(L"Ses eklenemedi: " + err);
+                                }
+                            }
                             break;
                         }
                         case BTN_SET_720P:
@@ -4457,6 +4511,36 @@ LRESULT MainWindow::OnMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         }
 
+        case WM_DROPFILES: {
+            HDROP hDrop = reinterpret_cast<HDROP>(wParam);
+            if (activeTab_ == 2) {
+                UINT count = DragQueryFileW(hDrop, 0xFFFFFFFF, nullptr, 0);
+                for (UINT i = 0; i < count; ++i) {
+                    wchar_t path[MAX_PATH] = {};
+                    if (DragQueryFileW(hDrop, i, path, MAX_PATH) == 0) continue;
+                    std::wstring wp(path);
+                    size_t dot = wp.find_last_of(L'.');
+                    std::wstring ext = (dot != std::wstring::npos) ? ToLowerStr(wp.substr(dot)) : L"";
+                    if (ext == L".mp3" || ext == L".wav" || ext == L".m4a" || ext == L".aac" || ext == L".flac") {
+                        std::wstring importedName, err;
+                        if (ImportCustomSoundToWav(wp, importedName, err)) {
+                            AppConfig cfg = app_.Config();
+                            cfg.soundCustomFile = importedName;
+                            if (cb_.onConfigApplied) cb_.onConfigApplied(cfg);
+                            PlayClipChime(cfg.soundPreset, cfg.soundVolumePct, cfg.soundCustomFile);
+                            SetFooterMessage(L"Özel bildirim sesi eklendi: " + FormatCustomSoundLabel(importedName));
+                            InvalidateRect(hwnd_, nullptr, FALSE);
+                        } else {
+                            SetFooterMessage(L"Ses eklenemedi: " + err);
+                        }
+                        break;
+                    }
+                }
+            }
+            DragFinish(hDrop);
+            return 0;
+        }
+
         case WM_HSCROLL: {
             HWND src = reinterpret_cast<HWND>(lParam);
             if (src == trkGameVol_ || src == trkMicVol_ || src == trkMicGate_ || src == trkSoundVol_) {
@@ -4579,7 +4663,7 @@ LRESULT MainWindow::OnMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                     break;
                 }
                 case ID_BTN_TEST_SOUND:
-                    PlayClipChime(app_.Config().soundPreset, app_.Config().soundVolumePct);
+                    PlayClipChime(app_.Config().soundPreset, app_.Config().soundVolumePct, app_.Config().soundCustomFile);
                     break;
                 case ID_CHK_MOBILE_SYNC: {
                     AppConfig cfg = app_.Config();
