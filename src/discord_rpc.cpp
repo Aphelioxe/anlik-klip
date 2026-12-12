@@ -59,7 +59,7 @@ bool IsIgnoredNonGameExe(const wchar_t* exeName) {
     return false;
 }
 
-std::wstring GetExeNameForHwnd(HWND hwnd) {
+std::wstring GetExeFullPathForHwnd(HWND hwnd) {
     if (!hwnd) return {};
     DWORD pid = 0;
     GetWindowThreadProcessId(hwnd, &pid);
@@ -68,18 +68,70 @@ std::wstring GetExeNameForHwnd(HWND hwnd) {
     if (!hProc) return {};
     wchar_t path[MAX_PATH] = {};
     DWORD len = MAX_PATH;
-    std::wstring exeName;
+    std::wstring full;
     if (QueryFullProcessImageNameW(hProc, 0, path, &len) && len > 0) {
-        std::wstring full(path, len);
-        size_t sl = full.find_last_of(L"\\/");
-        exeName = (sl != std::wstring::npos) ? full.substr(sl + 1) : full;
+        full.assign(path, len);
     }
     CloseHandle(hProc);
-    return exeName;
+    return full;
+}
+
+std::wstring ToLowerWide(std::wstring s) {
+    for (wchar_t& c : s) c = static_cast<wchar_t>(towlower(c));
+    return s;
+}
+
+std::string DetectGameFromInstallPath(const std::wstring& fullPath) {
+    if (fullPath.empty()) return {};
+    std::wstring lower = ToLowerWide(fullPath);
+
+    // Skip crash handlers / launchers / anti-cheat helpers
+    if (lower.find(L"crashreport") != std::wstring::npos ||
+        lower.find(L"unitycrashhandler") != std::wstring::npos ||
+        lower.find(L"easyanticheat") != std::wstring::npos ||
+        lower.find(L"battleye") != std::wstring::npos ||
+        lower.find(L"redist") != std::wstring::npos ||
+        lower.find(L"wallpaper_engine") != std::wstring::npos ||
+        lower.find(L"soundpad") != std::wstring::npos ||
+        lower.find(L"lossless scaling") != std::wstring::npos ||
+        lower.find(L"obs studio") != std::wstring::npos ||
+        lower.find(L"blender") != std::wstring::npos) {
+        return {};
+    }
+
+    static constexpr const wchar_t* kMarkers[] = {
+        L"\\steamapps\\common\\",
+        L"\\epic games\\",
+        L"\\riot games\\",
+        L"\\xboxgames\\",
+        L"\\gog galaxy\\games\\"
+    };
+
+    for (const wchar_t* marker : kMarkers) {
+        size_t pos = lower.find(marker);
+        if (pos == std::wstring::npos) continue;
+        size_t start = pos + wcslen(marker);
+        size_t end = fullPath.find_first_of(L"\\/", start);
+        if (end == std::wstring::npos || end <= start) continue;
+        std::wstring folder = fullPath.substr(start, end - start);
+        std::wstring fl = ToLowerWide(folder);
+        if (fl == L"steamworks shared" || fl == L"riot client" || fl == L"launcher" ||
+            fl == L"directxredist" || fl == L"wallpaper engine") {
+            return {};
+        }
+        if (fl == L"garrysmod") return "Garry's Mod";
+        if (fl == L"elden ring") return "Elden Ring";
+        if (folder.size() > 36) folder.resize(36);
+        return WideToUtf8(folder);
+    }
+    return {};
 }
 
 std::string KnownGameFromWindow(HWND hwnd, std::wstring* outExeName = nullptr) {
-    std::wstring exeName = GetExeNameForHwnd(hwnd);
+    std::wstring fullPath = GetExeFullPathForHwnd(hwnd);
+    if (fullPath.empty()) return {};
+    size_t sl = fullPath.find_last_of(L"\\/");
+    std::wstring exeName = (sl != std::wstring::npos) ? fullPath.substr(sl + 1) : fullPath;
     if (outExeName) *outExeName = exeName;
     if (exeName.empty()) return {};
 
@@ -117,7 +169,9 @@ std::string KnownGameFromWindow(HWND hwnd, std::wstring* outExeName = nullptr) {
     if (eq(L"dota2.exe")) return "Dota 2";
     if (eq(L"TslGame.exe")) return "PUBG";
     if (eq(L"RainbowSix.exe") || eq(L"RainbowSix_BE.exe") || eq(L"RainbowSix_Vulkan.exe")) return "Rainbow Six Siege";
-    return {};
+
+    // Automatically detect any Steam / Epic / Riot / Xbox / GOG game from its install folder
+    return DetectGameFromInstallPath(fullPath);
 }
 
 std::string DetectActiveGameNameUtf8() {
@@ -183,6 +237,21 @@ const char* GameIconUrl(const std::string& gameName) {
     if (gameName == "Dota 2") return "https://cdn.discordapp.com/app-icons/356875988589740042/6b4b3fa4c83555d3008de69d33a60588.png?size=256";
     if (gameName == "PUBG") return "https://cdn.discordapp.com/app-icons/1402418717781921935/9d616d0c960ff87c3bc6beb9475362f5.png?size=256";
     if (gameName == "Rainbow Six Siege") return "https://cdn.discordapp.com/app-icons/356876590342340608/01125e693db476e6f83f7d9769080fd0.png?size=256";
+    if (gameName == "Stardew Valley") return "https://cdn.discordapp.com/app-icons/359509387670192128/1e84012079d438b46bbb3c3bf2a409bb.png?size=256";
+    if (gameName == "Terraria") return "https://cdn.discordapp.com/app-icons/1402418344912752671/4c3c185abc0dfb4cb1ec5612de4d7366.png?size=256";
+    if (gameName == "Rust") return "https://cdn.discordapp.com/app-icons/1402418594532298837/9ab7e18473429b016307b867e6c924a4.png?size=256";
+    if (gameName == "Phasmophobia") return "https://cdn.discordapp.com/app-icons/1402418103702524046/5264f0edf1f23be2f7e85b213e24a60e.png?size=256";
+    if (gameName == "Lethal Company") return "https://cdn.discordapp.com/app-icons/1167674267748540516/4f1ee29121b9a0f4dfcc4ce6bb9bd5af.png?size=256";
+    if (gameName == "Euro Truck Simulator 2") return "https://cdn.discordapp.com/app-icons/1402418075726254102/46bfdfc58e4eacbfde29b2461e118e78.png?size=256";
+    if (gameName == "Elden Ring") return "https://cdn.discordapp.com/app-icons/1402418436809953330/28c674e1de18e7a100a44559d64a55b8.png?size=256";
+    if (gameName == "Cyberpunk 2077") return "https://cdn.discordapp.com/app-icons/787443973538971748/023b9ec72cd60e31e25bca878c77984a.png?size=256";
+    if (gameName == "Dead by Daylight") return "https://cdn.discordapp.com/app-icons/357607133254254632/10e00dd3d2a7677eed99edb506d21c15.png?size=256";
+    if (gameName == "Left 4 Dead 2") return "https://cdn.discordapp.com/app-icons/356954277803065354/0a542ebb0544c5427f24deb3c67fcc99.png?size=256";
+    if (gameName == "Hollow Knight") return "https://cdn.discordapp.com/app-icons/363431029484027904/b7f2b032a4f5f84e9520dff2f3fe27bb.png?size=256";
+    if (gameName == "Palworld") return "https://cdn.discordapp.com/app-icons/1197827812623650866/f2039761488809de552d44ebc6739ffe.png?size=256";
+    if (gameName == "Garry's Mod") return "https://cdn.discordapp.com/app-icons/356879032584896512/ade1008d735a1a134693b15ce02d79a8.png?size=256";
+    if (gameName == "The Forest") return "https://cdn.discordapp.com/app-icons/363409179668512788/d757f03369c68943d76d6252f47a4813.png?size=256";
+    if (gameName == "Subnautica") return "https://cdn.discordapp.com/app-icons/1402418337052622949/a6af0d56d783dbb61028759bdcaf3886.png?size=256";
     return kAppIconUrl;
 }
 
