@@ -464,6 +464,7 @@ bool MainWindow::Create(int initialTab) {
 
     openAnimStartMs_ = GetTickCount64();
     ShowWindow(hwnd_, SW_SHOWNORMAL);
+    updateChecking_ = true;
     updater_.CheckAsync(hwnd_, ui::WM_MW_UPDATE_STATE);
     UpdateWindow(hwnd_);
     SetForegroundWindow(hwnd_);
@@ -3118,6 +3119,47 @@ void MainWindow::PaintWindow(HDC targetDc) {
             g.DrawString(L"Video, ses ve kısayol değişiklikleri anında uygulanır.", -1, &fSmall,
                 Gdiplus::RectF((float)(S(242) + sox), (float)S(42), (float)S(460), (float)S(18)), &sfLeft, &brMuted);
 
+            // Update status / action button in Settings header (top-right)
+            {
+                const int uw = S(204);
+                const int uh = S(32);
+                const int ux = cw - S(26) - uw + sox;
+                const int uy = S(20);
+                RECT urc{ ux, uy, ux + uw, uy + uh };
+                wchar_t uTxt[64] = {};
+                bool uEnabled = true;
+                Gdiplus::Color uBase, uHov, uBdr;
+                if (updateDownloading_) {
+                    swprintf(uTxt, 64, L"Güncelleniyor... %%%d", updatePct_);
+                    uEnabled = false;
+                    uBase = Gc(22, 101, 52); uHov = uBase; uBdr = Gc(134, 239, 172, 160);
+                } else if (updateAvailable_) {
+                    swprintf(uTxt, 64, L"↻  Güncelle ve Yeniden Başlat");
+                    uBase = Gc(22, 163, 74); uHov = Gc(34, 197, 94); uBdr = Gc(134, 239, 172, 180);
+                } else if (updateChecking_) {
+                    swprintf(uTxt, 64, L"Kontrol ediliyor...");
+                    uEnabled = false;
+                    uBase = Gc(24, 31, 48); uHov = uBase; uBdr = Gc(54, 70, 102);
+                } else if (updateChecked_) {
+                    swprintf(uTxt, 64, L"✓  Güncel");
+                    uBase = Gc(20, 42, 34); uHov = Gc(26, 56, 44); uBdr = Gc(52, 211, 153, 150);
+                } else {
+                    swprintf(uTxt, 64, L"Güncellemeleri Denetle");
+                    uBase = Gc(24, 31, 48); uHov = Gc(36, 46, 68); uBdr = Gc(54, 70, 102);
+                }
+                customButtons_.push_back({ BTN_SET_CHECK_UPDATE, urc, uEnabled });
+                bool hov = uEnabled && (hoverBtnId_ == BTN_SET_CHECK_UPDATE);
+                bool prs = uEnabled && (pressedBtnId_ == BTN_SET_CHECK_UPDATE);
+                FillRoundRect(g, (float)urc.left, (float)urc.top, (float)uw, (float)uh, (float)S(9),
+                    (hov || prs) ? uHov : uBase);
+                StrokeRoundRect(g, (float)urc.left, (float)urc.top, (float)uw, (float)uh, (float)S(9), uBdr);
+                Gdiplus::SolidBrush uTb(updateChecked_ && !updateAvailable_ && !updateChecking_ && !updateDownloading_
+                    ? Gc(110, 231, 183) : Gc(242, 246, 252));
+                g.DrawString(uTxt, -1, &fSmall,
+                    Gdiplus::RectF((float)urc.left, (float)urc.top, (float)uw, (float)uh),
+                    &sfCenter, &uTb);
+            }
+
             // Card 1: Video & Buffer (Blue glow accent)
             FillRoundRect(g, (float)(S(242) + sox), (float)S(68), (float)S(320), (float)S(180), (float)S(12), Gc(16, 21, 33));
             FillRoundRectGrad(g, (float)(S(242) + sox), (float)S(68), (float)S(320), (float)S(32), (float)S(12), Gc(37, 99, 235, 42), Gc(16, 21, 33, 0));
@@ -4148,11 +4190,16 @@ LRESULT MainWindow::OnMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                             SendMessageW(chkMicMute_, BM_SETCHECK, app_.Config().micMuted ? BST_CHECKED : BST_UNCHECKED, 0);
                             break;
                         case BTN_SIDE_UPDATE:
+                        case BTN_SET_CHECK_UPDATE:
                             if (updateAvailable_ && !updateDownloading_) {
                                 updateDownloading_ = true;
                                 updatePct_ = 0;
-                                SetFooterMessage(L"Güncelleme indiriliyor, ayarlarınız korunacak...");
+                                SetFooterMessage(L"Güncelleme indiriliyor, ayarlarınız ve klipleriniz korunacak...");
                                 updater_.StartInstallAndRestart(hwnd_, ui::WM_MW_UPDATE_STATE);
+                                InvalidateRect(hwnd_, nullptr, FALSE);
+                            } else if (!updateAvailable_ && !updateChecking_ && !updateDownloading_) {
+                                updateChecking_ = true;
+                                updater_.CheckAsync(hwnd_, ui::WM_MW_UPDATE_STATE);
                                 InvalidateRect(hwnd_, nullptr, FALSE);
                             }
                             break;
@@ -4351,8 +4398,10 @@ LRESULT MainWindow::OnMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         }
 
         case ui::WM_MW_UPDATE_STATE: {
-            if (wParam == 1) {
-                updateAvailable_ = true;
+            if (wParam == 0 || wParam == 1) {
+                updateChecking_ = false;
+                updateChecked_ = true;
+                updateAvailable_ = (wParam == 1);
                 InvalidateRect(hwnd_, nullptr, FALSE);
             } else if (wParam == 2) {
                 updatePct_ = static_cast<int>(lParam);

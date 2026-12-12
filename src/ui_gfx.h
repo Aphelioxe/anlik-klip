@@ -62,6 +62,7 @@ enum CustomBtnId {
     BTN_CLIP_DELETE,
     BTN_SET_720P,
     BTN_SET_1080P,
+    BTN_SET_CHECK_UPDATE,
 
     // Player & Trim controls
     BTN_PLY_BACK = 50,

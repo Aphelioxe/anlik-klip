@@ -227,6 +227,8 @@ private:
 
     AppUpdater updater_;
     bool updateAvailable_ = false;
+    bool updateChecking_ = false;
+    bool updateChecked_ = false;
     bool updateDownloading_ = false;
     int updatePct_ = 0;
     HBITMAP hoverScrubBmp_ = nullptr;
