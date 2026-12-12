@@ -105,8 +105,29 @@ bool ParseLatestReleaseJson(const std::string& json, std::string& outTag,
         if (namePos == std::string::npos) break;
 
         size_t objStart = json.rfind('{', namePos);
-        size_t objEnd = json.find('}', namePos);
-        if (objStart == std::string::npos || objEnd == std::string::npos || objEnd <= objStart) {
+        if (objStart == std::string::npos) {
+            pos = namePos + 15;
+            continue;
+        }
+        // Match balanced braces so nested objects (like "uploader": {...}) don't truncate the asset
+        size_t objEnd = std::string::npos;
+        int depth = 0;
+        bool inStr = false;
+        for (size_t i = objStart; i < json.size(); ++i) {
+            char c = json[i];
+            if (inStr) {
+                if (c == '\\' && i + 1 < json.size()) { ++i; continue; }
+                if (c == '"') inStr = false;
+            } else {
+                if (c == '"') inStr = true;
+                else if (c == '{') ++depth;
+                else if (c == '}') {
+                    --depth;
+                    if (depth == 0) { objEnd = i; break; }
+                }
+            }
+        }
+        if (objEnd == std::string::npos || objEnd <= objStart) {
             pos = namePos + 15;
             continue;
         }
