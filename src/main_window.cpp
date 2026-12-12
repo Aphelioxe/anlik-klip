@@ -2437,23 +2437,15 @@ void MainWindow::PaintWindow(HDC targetDc) {
             Gc(0, 0, 0, 0), true, false);
 
         if (updateAvailable_) {
-            wchar_t updLbl[64] = {};
-            if (updateDownloading_) {
-                swprintf(updLbl, 64, L"Güncelleniyor... %%%d", updatePct_);
-            } else {
-                swprintf(updLbl, 64, L"↻  Yeniden Başlat ve Güncelle");
-            }
             RECT urc{ S(16), S(294), S(16 + 188), S(294 + 36) };
-            bool uEnabled = !updateDownloading_;
-            customButtons_.push_back({ BTN_SIDE_UPDATE, urc, uEnabled });
-            bool uHov = uEnabled && (hoverBtnId_ == BTN_SIDE_UPDATE);
-            bool uPrs = uEnabled && (pressedBtnId_ == BTN_SIDE_UPDATE);
-            Gdiplus::Color uCol = !uEnabled ? Gc(22, 101, 52)
-                                           : (uPrs || uHov ? Gc(34, 197, 94) : Gc(22, 163, 74));
+            customButtons_.push_back({ BTN_SIDE_UPDATE, urc, true });
+            bool uHov = (hoverBtnId_ == BTN_SIDE_UPDATE);
+            bool uPrs = (pressedBtnId_ == BTN_SIDE_UPDATE);
+            Gdiplus::Color uCol = (uPrs || uHov) ? Gc(34, 197, 94) : Gc(22, 163, 74);
             FillRoundRect(g, (float)urc.left, (float)urc.top, (float)S(188), (float)S(36), (float)S(9), uCol);
             StrokeRoundRect(g, (float)urc.left, (float)urc.top, (float)S(188), (float)S(36), (float)S(9), Gc(134, 239, 172, 170));
             Gdiplus::SolidBrush uTb(Gc(245, 252, 248));
-            g.DrawString(updLbl, -1, &fSmall,
+            g.DrawString(L"↻  Yeni Sürüm Var (İndir)", -1, &fSmall,
                 Gdiplus::RectF((float)urc.left, (float)urc.top, (float)S(188), (float)S(36)),
                 &sfCenter, &uTb);
         }
@@ -3153,12 +3145,8 @@ void MainWindow::PaintWindow(HDC targetDc) {
                 wchar_t uTxt[64] = {};
                 bool uEnabled = true;
                 Gdiplus::Color uBase, uHov, uBdr;
-                if (updateDownloading_) {
-                    swprintf(uTxt, 64, L"Güncelleniyor... %%%d", updatePct_);
-                    uEnabled = false;
-                    uBase = Gc(22, 101, 52); uHov = uBase; uBdr = Gc(134, 239, 172, 160);
-                } else if (updateAvailable_) {
-                    swprintf(uTxt, 64, L"↻  Güncelle ve Yeniden Başlat");
+                if (updateAvailable_) {
+                    swprintf(uTxt, 64, L"↻  Yeni Sürüm Var (İndir)");
                     uBase = Gc(22, 163, 74); uHov = Gc(34, 197, 94); uBdr = Gc(134, 239, 172, 180);
                 } else if (updateChecking_) {
                     swprintf(uTxt, 64, L"Kontrol ediliyor...");
@@ -3177,7 +3165,7 @@ void MainWindow::PaintWindow(HDC targetDc) {
                 FillRoundRect(g, (float)urc.left, (float)urc.top, (float)uw, (float)uh, (float)S(9),
                     (hov || prs) ? uHov : uBase);
                 StrokeRoundRect(g, (float)urc.left, (float)urc.top, (float)uw, (float)uh, (float)S(9), uBdr);
-                Gdiplus::SolidBrush uTb(updateChecked_ && !updateAvailable_ && !updateChecking_ && !updateDownloading_
+                Gdiplus::SolidBrush uTb(updateChecked_ && !updateAvailable_ && !updateChecking_
                     ? Gc(110, 231, 183) : Gc(242, 246, 252));
                 g.DrawString(uTxt, -1, &fSmall,
                     Gdiplus::RectF((float)urc.left, (float)urc.top, (float)uw, (float)uh),
@@ -4234,13 +4222,10 @@ LRESULT MainWindow::OnMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                             break;
                         case BTN_SIDE_UPDATE:
                         case BTN_SET_CHECK_UPDATE:
-                            if (updateAvailable_ && !updateDownloading_) {
-                                updateDownloading_ = true;
-                                updatePct_ = 0;
-                                SetFooterMessage(L"Güncelleme indiriliyor, ayarlarınız ve klipleriniz korunacak...");
-                                updater_.StartInstallAndRestart(hwnd_, ui::WM_MW_UPDATE_STATE);
-                                InvalidateRect(hwnd_, nullptr, FALSE);
-                            } else if (!updateAvailable_ && !updateChecking_ && !updateDownloading_) {
+                            if (updateAvailable_) {
+                                updater_.OpenReleasePage();
+                                SetFooterMessage(L"GitHub Releases sayfası tarayıcıda açıldı.");
+                            } else if (!updateChecking_) {
                                 updateChecking_ = true;
                                 updater_.CheckAsync(hwnd_, ui::WM_MW_UPDATE_STATE);
                                 InvalidateRect(hwnd_, nullptr, FALSE);
@@ -4535,15 +4520,6 @@ LRESULT MainWindow::OnMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 updateChecking_ = false;
                 updateChecked_ = true;
                 updateAvailable_ = (wParam == 1);
-                InvalidateRect(hwnd_, nullptr, FALSE);
-            } else if (wParam == 2) {
-                updatePct_ = static_cast<int>(lParam);
-                InvalidateRect(hwnd_, nullptr, FALSE);
-            } else if (wParam == 3) {
-                PostQuitMessage(0);
-            } else if (wParam == 4) {
-                updateDownloading_ = false;
-                SetFooterMessage(L"Güncelleme hatası: " + updater_.LastError());
                 InvalidateRect(hwnd_, nullptr, FALSE);
             }
             return 0;

@@ -234,8 +234,6 @@ private:
     bool updateAvailable_ = false;
     bool updateChecking_ = false;
     bool updateChecked_ = false;
-    bool updateDownloading_ = false;
-    int updatePct_ = 0;
     HBITMAP hoverScrubBmp_ = nullptr;
     double hoverScrubBmpSec_ = -1.0;
     std::thread hoverScrubThread_;
