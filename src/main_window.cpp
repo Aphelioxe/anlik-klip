@@ -3290,9 +3290,9 @@ void MainWindow::PaintWindow(HDC targetDc) {
 
             {
                 const AppConfig& mc = app_.Config();
-                std::wstring sndLbl = !mc.soundCustomFile.empty()
+                std::wstring sndLbl = (!mc.soundCustomFile.empty()
                     ? FormatCustomSoundLabel(mc.soundCustomFile)
-                    : GetClipSoundName(mc.soundPreset);
+                    : GetClipSoundName(mc.soundPreset)) + std::wstring(L"  ▾");
                 addBtnPx(BTN_SET_SOUND_PRESET, S(352) + sox, S(492), S(152), S(26),
                     sndLbl.c_str(),
                     Gc(24, 31, 48), Gc(36, 46, 68), Gc(54, 70, 102));
@@ -3781,6 +3781,9 @@ LRESULT MainWindow::OnMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 (nm->hwndFrom == trkGameVol_ || nm->hwndFrom == trkMicVol_ || nm->hwndFrom == trkMicGate_ || nm->hwndFrom == trkSoundVol_)) {
                 const auto* cd = reinterpret_cast<const NMCUSTOMDRAW*>(lParam);
                 if (cd->dwDrawStage == CDDS_PREPAINT) {
+                    RECT cr{};
+                    GetClientRect(nm->hwndFrom, &cr);
+                    FillRect(cd->hdc, &cr, brCard_);
                     return CDRF_NOTIFYITEMDRAW;
                 }
                 if (cd->dwDrawStage == CDDS_ITEMPREPAINT) {
@@ -4263,32 +4266,67 @@ LRESULT MainWindow::OnMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                         case BTN_SET_SOUND_PRESET: {
                             AppConfig cfg = app_.Config();
                             std::vector<std::wstring> customs = ListCustomSoundFiles();
-                            if (cfg.soundCustomFile.empty()) {
-                                if (cfg.soundPreset + 1 < kClipSoundCount) {
-                                    cfg.soundPreset += 1;
-                                } else if (!customs.empty()) {
-                                    cfg.soundCustomFile = customs[0];
-                                } else {
-                                    cfg.soundPreset = 0;
+                            HMENU menu = CreatePopupMenu();
+                            if (menu) {
+                                for (int i = 0; i < kClipSoundCount; ++i) {
+                                    UINT flags = MF_STRING | ((cfg.soundCustomFile.empty() && cfg.soundPreset == i) ? MF_CHECKED : 0);
+                                    AppendMenuW(menu, flags, static_cast<UINT_PTR>(10 + i), GetClipSoundName(i));
                                 }
-                            } else {
-                                int curIdx = -1;
-                                for (size_t i = 0; i < customs.size(); ++i) {
-                                    if (_wcsicmp(customs[i].c_str(), cfg.soundCustomFile.c_str()) == 0) {
-                                        curIdx = static_cast<int>(i);
-                                        break;
+                                if (!customs.empty()) {
+                                    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+                                    for (size_t i = 0; i < customs.size(); ++i) {
+                                        bool isCur = (!cfg.soundCustomFile.empty() &&
+                                            _wcsicmp(customs[i].c_str(), cfg.soundCustomFile.c_str()) == 0);
+                                        UINT flags = MF_STRING | (isCur ? MF_CHECKED : 0);
+                                        AppendMenuW(menu, flags, static_cast<UINT_PTR>(100 + i), FormatCustomSoundLabel(customs[i]).c_str());
                                     }
                                 }
-                                if (curIdx >= 0 && curIdx + 1 < static_cast<int>(customs.size())) {
-                                    cfg.soundCustomFile = customs[static_cast<size_t>(curIdx + 1)];
-                                } else {
+                                AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+                                AppendMenuW(menu, MF_STRING, 999, L"+ Özel Ses Ekle (MP3/WAV)...");
+
+                                POINT pt{};
+                                pt.x = S(352) + settingsOffsetX_;
+                                pt.y = S(492);
+                                ClientToScreen(hwnd_, &pt);
+                                int cmd = static_cast<int>(TrackPopupMenuEx(menu,
+                                    TPM_RETURNCMD | TPM_NONOTIFY | TPM_BOTTOMALIGN | TPM_LEFTALIGN,
+                                    pt.x, pt.y, hwnd_, nullptr));
+                                DestroyMenu(menu);
+
+                                if (cmd >= 10 && cmd < 10 + kClipSoundCount) {
                                     cfg.soundCustomFile.clear();
-                                    cfg.soundPreset = 0;
+                                    cfg.soundPreset = cmd - 10;
+                                    if (cb_.onConfigApplied) cb_.onConfigApplied(cfg);
+                                    PlayClipChime(cfg.soundPreset, cfg.soundVolumePct, cfg.soundCustomFile);
+                                    InvalidateRect(hwnd_, nullptr, FALSE);
+                                } else if (cmd >= 100 && static_cast<size_t>(cmd - 100) < customs.size()) {
+                                    cfg.soundCustomFile = customs[static_cast<size_t>(cmd - 100)];
+                                    if (cb_.onConfigApplied) cb_.onConfigApplied(cfg);
+                                    PlayClipChime(cfg.soundPreset, cfg.soundVolumePct, cfg.soundCustomFile);
+                                    InvalidateRect(hwnd_, nullptr, FALSE);
+                                } else if (cmd == 999) {
+                                    wchar_t fileBuf[MAX_PATH] = {};
+                                    OPENFILENAMEW ofn{};
+                                    ofn.lStructSize = sizeof(ofn);
+                                    ofn.hwndOwner = hwnd_;
+                                    ofn.lpstrFilter = L"Ses Dosyaları (*.mp3;*.wav;*.m4a;*.aac;*.flac)\0*.mp3;*.wav;*.m4a;*.aac;*.flac\0Tüm Dosyalar\0*.*\0";
+                                    ofn.lpstrFile = fileBuf;
+                                    ofn.nMaxFile = MAX_PATH;
+                                    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+                                    if (GetOpenFileNameW(&ofn)) {
+                                        std::wstring importedName, err;
+                                        if (ImportCustomSoundToWav(fileBuf, importedName, err)) {
+                                            cfg.soundCustomFile = importedName;
+                                            if (cb_.onConfigApplied) cb_.onConfigApplied(cfg);
+                                            PlayClipChime(cfg.soundPreset, cfg.soundVolumePct, cfg.soundCustomFile);
+                                            SetFooterMessage(L"Özel bildirim sesi eklendi: " + FormatCustomSoundLabel(importedName));
+                                            InvalidateRect(hwnd_, nullptr, FALSE);
+                                        } else {
+                                            SetFooterMessage(L"Ses eklenemedi: " + err);
+                                        }
+                                    }
                                 }
                             }
-                            if (cb_.onConfigApplied) cb_.onConfigApplied(cfg);
-                            PlayClipChime(cfg.soundPreset, cfg.soundVolumePct, cfg.soundCustomFile);
-                            InvalidateRect(hwnd_, nullptr, FALSE);
                             break;
                         }
                         case BTN_SET_ADD_SOUND: {
@@ -4559,6 +4597,7 @@ LRESULT MainWindow::OnMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 cfg.micGateThresholdDb = gdb;
                 cfg.soundVolumePct = sv;
                 if (cb_.onConfigApplied) cb_.onConfigApplied(cfg);
+                InvalidateRect(src, nullptr, FALSE);
             }
             return 0;
         }
