@@ -2938,6 +2938,50 @@ bool EditMp4Clip(const ClipEditSpec& spec, std::string& outError,
     avgBr = std::max<uint32_t>(2500000u, std::min<uint32_t>(20000000u, avgBr));
     probeSr.Reset();
 
+    // Trim any leading empty gap at the start of a montage timeline so output begins immediately
+    ClipEditSpec adjSpec = spec;
+    double leadTrimSec = 0.0;
+    if (!spec.montageSegments.empty() || !overlaySegments.empty()) {
+        double minStart = 1e18;
+        bool hasSeqAtZero = false;
+        for (const auto& sg : segments) {
+            if (sg.timelineStartSec < 0.0) { hasSeqAtZero = true; break; }
+            minStart = std::min(minStart, sg.timelineStartSec);
+        }
+        if (!hasSeqAtZero) {
+            for (const auto& ov : overlaySegments) {
+                minStart = std::min(minStart, std::max(0.0, ov.timelineStartSec));
+            }
+            if (minStart < 1e17 && minStart > 0.001) {
+                leadTrimSec = minStart;
+                for (auto& sg : segments) {
+                    sg.timelineStartSec = std::max(0.0, sg.timelineStartSec - leadTrimSec);
+                }
+                for (auto& ov : overlaySegments) {
+                    ov.timelineStartSec = std::max(0.0, ov.timelineStartSec - leadTrimSec);
+                }
+                for (auto& mt : adjSpec.musicTracks) {
+                    if (mt.timelineStartSec < leadTrimSec) {
+                        double cut = leadTrimSec - mt.timelineStartSec;
+                        mt.trimStartSec = std::max(0.0, mt.trimStartSec + cut);
+                        if (mt.durationSec > 0.0) mt.durationSec = std::max(0.0, mt.durationSec - cut);
+                        mt.timelineStartSec = 0.0;
+                    } else {
+                        mt.timelineStartSec -= leadTrimSec;
+                    }
+                }
+                for (auto& tr : adjSpec.transitions) {
+                    tr.timelineSec -= leadTrimSec;
+                }
+                for (auto& fr : adjSpec.frameTransforms) {
+                    fr.startSec = std::max(0.0, fr.startSec - leadTrimSec);
+                    fr.endSec = std::max(0.0, fr.endSec - leadTrimSec);
+                }
+                Logger::Log("EditMp4Clip: trimmed leading empty gap %.2fs", leadTrimSec);
+            }
+        }
+    }
+
     double totalOutDurSec = 0.0;
     double minSegSpeed = 2.0;
     double maxSegSpeed = 0.5;
@@ -2960,7 +3004,7 @@ bool EditMp4Clip(const ClipEditSpec& spec, std::string& outError,
     if (totalOutDurSec < 0.2) totalOutDurSec = 0.2;
 
     std::vector<DecodedMusicTrack> decodedMusic;
-    for (const auto& mt : spec.musicTracks) {
+    for (const auto& mt : adjSpec.musicTracks) {
         if (mt.path.empty() || mt.volPct <= 0) continue;
         const double tlStart = std::max(0.0, mt.timelineStartSec);
         if (tlStart >= totalOutDurSec - 0.05) continue;
@@ -3059,7 +3103,7 @@ bool EditMp4Clip(const ClipEditSpec& spec, std::string& outError,
     const LONGLONG outFrameDur100 = (10000000LL * outFpsD) / std::max<uint32_t>(1u, outFpsN);
 
     EditEncodeParams ep;
-    ep.spec = &spec;
+    ep.spec = &adjSpec;
     ep.segments = &segments;
     ep.overlaySegments = &overlaySegments;
     ep.decodedMusic = &decodedMusic;
