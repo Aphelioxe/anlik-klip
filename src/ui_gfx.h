@@ -42,6 +42,7 @@ struct TrimDoneMsg {
 
 enum CustomBtnId {
     BTN_TAB_CLIPS = 1,
+    BTN_TAB_FAVS,
     BTN_TAB_MONTAGE,
     BTN_TAB_SETTINGS,
     BTN_SIDE_SAVE,

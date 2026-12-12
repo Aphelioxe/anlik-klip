@@ -162,6 +162,11 @@ private:
     float tabAnimT_ = 1.0f;
     int tabAnimDir_ = 1;
     float tabIndicatorY_ = 118.0f;
+    float TabPillY() const {
+        if (activeTab_ == 0) return favOnly_ ? 160.0f : 118.0f;
+        if (activeTab_ == 1) return 202.0f;
+        return 244.0f;
+    }
     bool trackingMouse_ = false;
     std::vector<UiButtonRect> customButtons_;
 

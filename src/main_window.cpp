@@ -460,7 +460,7 @@ bool MainWindow::Create(int initialTab) {
     RefreshClips();
     SwitchTab(initialTab);
     tabAnimT_ = 1.0f;
-    tabIndicatorY_ = 118.0f + static_cast<float>(activeTab_) * 42.0f;
+    tabIndicatorY_ = TabPillY();
 
     openAnimStartMs_ = GetTickCount64();
     ShowWindow(hwnd_, SW_SHOWNORMAL);
@@ -2375,7 +2375,7 @@ void MainWindow::PaintWindow(HDC targetDc) {
                 g.DrawString(badge.c_str(), -1, &fSmall,
                     Gdiplus::RectF((float)(rc.right - S(40)), (float)(rc.top + S(8)), (float)S(30), (float)S(20)),
                     &sfCenter, &tb);
-            } else if (id == BTN_TAB_CLIPS || id == BTN_TAB_MONTAGE || id == BTN_TAB_SETTINGS) {
+            } else if (id == BTN_TAB_CLIPS || id == BTN_TAB_FAVS || id == BTN_TAB_MONTAGE || id == BTN_TAB_SETTINGS) {
                 g.DrawString(label.c_str(), -1, &fBold,
                     Gdiplus::RectF((float)rc.left + S(14), (float)rc.top, (float)(rc.right - rc.left - S(20)), (float)(rc.bottom - rc.top)),
                     &sfLeft, &tb);
@@ -2388,7 +2388,7 @@ void MainWindow::PaintWindow(HDC targetDc) {
 
         // Animated sliding active tab pill in sidebar
         {
-            float targetY = 118.0f + static_cast<float>(activeTab_) * 42.0f;
+            float targetY = TabPillY();
             float pillY = tabIndicatorY_ + (targetY - tabIndicatorY_) * tabAnimT_;
             FillRoundRectGrad(g, (float)S(16), (float)S(static_cast<int>(pillY)), (float)S(188), (float)S(36), (float)S(9),
                 Gc(37, 99, 235, 70), Gc(99, 102, 241, 40));
@@ -2403,12 +2403,21 @@ void MainWindow::PaintWindow(HDC targetDc) {
         addBtn(BTN_TAB_CLIPS, 16, 118, 188, 36, L"Kliplerim",
             Gc(0, 0, 0, 0), Gc(34, 45, 70, 140),
             Gc(0, 0, 0, 0), true, false, cntStr);
+        size_t favCnt = 0;
+        for (const auto& c : clips_) {
+            if (c.isFavorite) ++favCnt;
+        }
+        wchar_t favCntStr[16] = {};
+        if (favCnt > 0) swprintf(favCntStr, 16, L"%zu", favCnt);
+        addBtn(BTN_TAB_FAVS, 16, 160, 188, 36, L"Favori Kliplerim",
+            Gc(0, 0, 0, 0), Gc(34, 45, 70, 140),
+            Gc(0, 0, 0, 0), true, false, favCntStr);
         wchar_t mntCntStr[16] = {};
         if (!montagePaths_.empty()) swprintf(mntCntStr, 16, L"%zu", montagePaths_.size());
-        addBtn(BTN_TAB_MONTAGE, 16, 160, 188, 36, L"Montaj",
+        addBtn(BTN_TAB_MONTAGE, 16, 202, 188, 36, L"Montaj",
             Gc(0, 0, 0, 0), Gc(34, 45, 70, 140),
             Gc(0, 0, 0, 0), true, false, mntCntStr);
-        addBtn(BTN_TAB_SETTINGS, 16, 202, 188, 36, L"Ayarlar",
+        addBtn(BTN_TAB_SETTINGS, 16, 244, 188, 36, L"Ayarlar",
             Gc(0, 0, 0, 0), Gc(34, 45, 70, 140),
             Gc(0, 0, 0, 0), true, false);
 
@@ -2419,7 +2428,7 @@ void MainWindow::PaintWindow(HDC targetDc) {
             } else {
                 swprintf(updLbl, 64, L"↻  Yeniden Başlat ve Güncelle");
             }
-            RECT urc{ S(16), S(254), S(16 + 188), S(254 + 36) };
+            RECT urc{ S(16), S(294), S(16 + 188), S(294 + 36) };
             bool uEnabled = !updateDownloading_;
             customButtons_.push_back({ BTN_SIDE_UPDATE, urc, uEnabled });
             bool uHov = uEnabled && (hoverBtnId_ == BTN_SIDE_UPDATE);
@@ -2839,11 +2848,11 @@ void MainWindow::PaintWindow(HDC targetDc) {
             }
         } else if (activeTab_ == 0) {
             // ================= TAB 0: KLİPLERİM (GALLERY + FAVORITES + SEARCH) =================
-            g.DrawString(L"Kayıtlı Klipler", -1, &fTitle,
+            g.DrawString(favOnly_ ? L"Favori Kliplerim" : L"Kayıtlı Klipler", -1, &fTitle,
                 Gdiplus::RectF((float)S(242), (float)S(12), (float)S(160), (float)S(28)), &sfLeft, &brText);
             {
                 wchar_t totBuf[32] = {};
-                swprintf(totBuf, 32, L"%zu Klip", clips_.size());
+                swprintf(totBuf, 32, L"%zu Klip", favOnly_ ? filteredIndices_.size() : clips_.size());
                 FillRoundRect(g, (float)S(404), (float)S(16), (float)S(74), (float)S(22), (float)S(11), Gc(28, 36, 54));
                 StrokeRoundRect(g, (float)S(404), (float)S(16), (float)S(74), (float)S(22), (float)S(11), Gc(54, 70, 102));
                 Gdiplus::SolidBrush brBadge(Gc(148, 163, 184));
@@ -3379,7 +3388,7 @@ LRESULT MainWindow::OnMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                     float rawTab = std::min(1.0f, static_cast<float>(now - tabAnimStartMs_) / 140.0f);
                     tabAnimT_ = rawTab;
                     if (rawTab >= 1.0f) {
-                        tabIndicatorY_ = 118.0f + static_cast<float>(activeTab_) * 42.0f;
+                        tabIndicatorY_ = TabPillY();
                     }
                     if (hwnd_) {
                         RECT sideTabsRc{ S(14), S(114), S(208), S(246) };
@@ -4143,6 +4152,13 @@ LRESULT MainWindow::OnMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                     }
                     switch (target) {
                         case BTN_TAB_CLIPS:
+                            favOnly_ = false;
+                            if (activeTab_ == 0 && playerOpen_) CloseEmbeddedPlayer();
+                            SwitchTab(0);
+                            RefreshClips();
+                            break;
+                        case BTN_TAB_FAVS:
+                            favOnly_ = true;
                             if (activeTab_ == 0 && playerOpen_) CloseEmbeddedPlayer();
                             SwitchTab(0);
                             RefreshClips();
