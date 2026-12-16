@@ -2436,12 +2436,9 @@ void MainWindow::PaintWindow(HDC targetDc) {
         addBtn(BTN_TAB_MONTAGE, 16, 190, 188, 34, L"Montaj",
             Gc(0, 0, 0, 0), Gc(34, 45, 70, 140),
             Gc(0, 0, 0, 0), true, false, mntCntStr);
-        wchar_t gtBadge[16] = {};
-        auto gtStats = app_.GetGamePlayStats();
-        if (!gtStats.empty()) swprintf(gtBadge, 16, L"%zu", gtStats.size());
         addBtn(BTN_TAB_GAMES, 16, 228, 188, 34, L"Oyun Süreleri",
             Gc(0, 0, 0, 0), Gc(34, 45, 70, 140),
-            Gc(0, 0, 0, 0), true, false, gtBadge);
+            Gc(0, 0, 0, 0), true, false);
         addBtn(BTN_TAB_SETTINGS, 16, 266, 188, 34, L"Ayarlar",
             Gc(0, 0, 0, 0), Gc(34, 45, 70, 140),
             Gc(0, 0, 0, 0), true, false);
