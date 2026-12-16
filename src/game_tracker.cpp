@@ -1,4 +1,5 @@
 #include "game_tracker.h"
+#include "config.h" // EnsureDirectoryExists
 #include "com_ptr.h" // Logger
 
 #include <algorithm>
@@ -221,9 +222,16 @@ GameTracker::~GameTracker() {
     Stop();
 }
 
-void GameTracker::Start(std::wstring dataFilePath) {
+void GameTracker::Start(std::wstring dataFilePath, std::wstring legacyFilePath) {
     Stop();
     dataPath_ = std::move(dataFilePath);
+    legacyPath_ = std::move(legacyFilePath);
+    if (!dataPath_.empty()) {
+        size_t sl = dataPath_.find_last_of(L"\\/");
+        if (sl != std::wstring::npos) {
+            EnsureDirectoryExists(dataPath_.substr(0, sl));
+        }
+    }
     LoadFromDisk();
     stop_.store(false);
     thread_ = std::thread(&GameTracker::ThreadMain, this);
@@ -242,12 +250,9 @@ void GameTracker::Stop() {
     }
 }
 
-void GameTracker::LoadFromDisk() {
-    std::lock_guard<std::mutex> lk(dataMutex_);
-    stats_.clear();
-    if (dataPath_.empty()) return;
-
-    HANDLE h = CreateFileW(dataPath_.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+void GameTracker::LoadSingleFileLocked(const std::wstring& path) {
+    if (path.empty()) return;
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
     if (h == INVALID_HANDLE_VALUE) return;
     DWORD sz = GetFileSize(h, nullptr);
     std::string raw;
@@ -282,6 +287,23 @@ void GameTracker::LoadFromDisk() {
     }
 }
 
+void GameTracker::LoadFromDisk() {
+    std::lock_guard<std::mutex> lk(dataMutex_);
+    stats_.clear();
+    if (!legacyPath_.empty() && _wcsicmp(legacyPath_.c_str(), dataPath_.c_str()) != 0) {
+        LoadSingleFileLocked(legacyPath_);
+    }
+    if (!dataPath_.empty()) {
+        LoadSingleFileLocked(dataPath_ + L".bak");
+        LoadSingleFileLocked(dataPath_);
+    }
+    // If legacy file had entries not yet in AppData primary file, persist immediately
+    if (!stats_.empty() && !dataPath_.empty() &&
+        GetFileAttributesW(dataPath_.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        SaveToDiskLocked();
+    }
+}
+
 void GameTracker::SaveToDiskLocked() {
     if (dataPath_.empty()) return;
     std::string buf;
@@ -296,6 +318,9 @@ void GameTracker::SaveToDiskLocked() {
         buf += num;
     }
 
+    if (GetFileAttributesW(dataPath_.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        CopyFileW(dataPath_.c_str(), (dataPath_ + L".bak").c_str(), FALSE);
+    }
     std::wstring tmp = dataPath_ + L".tmp";
     HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return;
@@ -347,7 +372,7 @@ void GameTracker::ThreadMain() {
             currentSessionSec_ += elapsed;
             dirty_ = true;
         }
-        if (dirty_ && std::chrono::duration_cast<std::chrono::seconds>(now - lastSave).count() >= 120) {
+        if (dirty_ && std::chrono::duration_cast<std::chrono::seconds>(now - lastSave).count() >= 60) {
             SaveToDiskLocked();
             dirty_ = false;
             lastSave = now;

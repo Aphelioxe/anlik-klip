@@ -4,6 +4,7 @@
 
 #include <objbase.h>
 #include <psapi.h>
+#include <shlobj.h>
 #include <cstdio>
 
 RecorderApp::RecorderApp(std::wstring iniPath)
@@ -16,10 +17,17 @@ RecorderApp::RecorderApp(std::wstring iniPath)
         SyncMobileServer();
     }
     {
-        std::wstring gtPath = iniPath_;
-        size_t sl = gtPath.find_last_of(L"\\/");
-        gtPath = (sl != std::wstring::npos) ? (gtPath.substr(0, sl + 1) + L"game_times.tsv") : L"game_times.tsv";
-        gameTracker_.Start(gtPath);
+        std::wstring legacyGtPath = iniPath_;
+        size_t sl = legacyGtPath.find_last_of(L"\\/");
+        legacyGtPath = (sl != std::wstring::npos) ? (legacyGtPath.substr(0, sl + 1) + L"game_times.tsv") : L"game_times.tsv";
+
+        std::wstring persistGtPath = legacyGtPath;
+        PWSTR localApp = nullptr;
+        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &localApp)) && localApp) {
+            persistGtPath = std::wstring(localApp) + L"\\AnlikKlip\\game_times.tsv";
+            CoTaskMemFree(localApp);
+        }
+        gameTracker_.Start(persistGtPath, legacyGtPath);
     }
     discord_.Start("1577699652088631306", [this]() -> DiscordActivityState {
         DiscordActivityState s;

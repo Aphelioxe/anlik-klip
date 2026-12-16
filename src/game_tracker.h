@@ -29,7 +29,7 @@ class GameTracker {
 public:
     ~GameTracker();
 
-    void Start(std::wstring dataFilePath);
+    void Start(std::wstring dataFilePath, std::wstring legacyFilePath = L"");
     void Stop();
 
     std::vector<GamePlayStat> GetStatsSnapshot() const;
@@ -39,9 +39,11 @@ public:
 private:
     void ThreadMain();
     void LoadFromDisk();
+    void LoadSingleFileLocked(const std::wstring& path);
     void SaveToDiskLocked();
 
     std::wstring dataPath_;
+    std::wstring legacyPath_;
     std::thread thread_;
     std::atomic<bool> stop_{false};
     std::mutex wakeMutex_;
