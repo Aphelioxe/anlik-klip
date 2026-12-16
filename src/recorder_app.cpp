@@ -15,6 +15,12 @@ RecorderApp::RecorderApp(std::wstring iniPath)
     if (cfg_.mobileSyncEnabled) {
         SyncMobileServer();
     }
+    {
+        std::wstring gtPath = iniPath_;
+        size_t sl = gtPath.find_last_of(L"\\/");
+        gtPath = (sl != std::wstring::npos) ? (gtPath.substr(0, sl + 1) + L"game_times.tsv") : L"game_times.tsv";
+        gameTracker_.Start(gtPath);
+    }
     discord_.Start("1577699652088631306", [this]() -> DiscordActivityState {
         DiscordActivityState s;
         s.recording = running_.load();
@@ -27,6 +33,7 @@ RecorderApp::RecorderApp(std::wstring iniPath)
 
 RecorderApp::~RecorderApp() {
     discord_.Stop();
+    gameTracker_.Stop();
     mobile_.Stop();
     StopBuffering();
     std::lock_guard<std::mutex> lk(saveThreadMutex_);

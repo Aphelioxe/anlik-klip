@@ -3,6 +3,7 @@
 #include "audio_engine.h"
 #include "config.h"
 #include "discord_rpc.h"
+#include "game_tracker.h"
 #include "mobile_sync.h"
 #include "ring_buffer.h"
 #include "video_engine.h"
@@ -57,6 +58,10 @@ public:
     std::wstring GetMobileError() const { return mobile_.LastError(); }
     void RegenerateMobilePin();
 
+    std::vector<GamePlayStat> GetGamePlayStats() const { return gameTracker_.GetStatsSnapshot(); }
+    std::string GetCurrentPlayingGame() const { return gameTracker_.CurrentPlayingGame(); }
+    int64_t GetCurrentGameSessionSeconds() const { return gameTracker_.CurrentSessionSeconds(); }
+
 private:
     void SyncMobileServer();
 
@@ -66,6 +71,7 @@ private:
     AudioEngine audio_;
     VideoEngine video_;
     MobileSyncServer mobile_;
+    GameTracker gameTracker_;
     DiscordRpc discord_;
 
     std::atomic<bool> running_{false};

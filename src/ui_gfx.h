@@ -19,6 +19,7 @@ namespace ui {
 inline constexpr UINT_PTR TIMER_PLAYER_ID        = 2;
 inline constexpr UINT_PTR TIMER_MIC_METER_ID     = 3;
 inline constexpr UINT_PTR TIMER_UI_ANIM_ID       = 4;
+inline constexpr UINT_PTR TIMER_GAME_TIME_ID     = 5;
 
 inline constexpr UINT WM_MW_THUMB_READY          = WM_APP + 20;
 inline constexpr UINT WM_MW_PLAYER_EVENT         = WM_APP + 21;
@@ -44,6 +45,7 @@ enum CustomBtnId {
     BTN_TAB_CLIPS = 1,
     BTN_TAB_FAVS,
     BTN_TAB_MONTAGE,
+    BTN_TAB_GAMES,
     BTN_TAB_SETTINGS,
     BTN_SIDE_SAVE,
     BTN_SIDE_TOGGLE,

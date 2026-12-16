@@ -1,4 +1,5 @@
 #include "discord_rpc.h"
+#include "game_tracker.h"
 #include "com_ptr.h" // Logger
 
 #include <cstdio>
@@ -6,14 +7,6 @@
 #include <vector>
 
 namespace {
-
-std::string WideToUtf8(const std::wstring& ws) {
-    if (ws.empty()) return {};
-    int n = WideCharToMultiByte(CP_UTF8, 0, ws.c_str(), static_cast<int>(ws.size()), nullptr, 0, nullptr, nullptr);
-    std::string out(n > 0 ? static_cast<size_t>(n) : 0, '\0');
-    if (n > 0) WideCharToMultiByte(CP_UTF8, 0, ws.c_str(), static_cast<int>(ws.size()), &out[0], n, nullptr, nullptr);
-    return out;
-}
 
 std::string JsonEscape(const std::string& s) {
     std::string out;
@@ -39,185 +32,6 @@ std::string JsonEscape(const std::string& s) {
         }
     }
     return out;
-}
-
-bool IsIgnoredNonGameExe(const wchar_t* exeName) {
-    static constexpr const wchar_t* kIgnored[] = {
-        L"explorer.exe", L"ShellExperienceHost.exe", L"SearchHost.exe", L"StartMenuExperienceHost.exe",
-        L"LockApp.exe", L"ApplicationFrameHost.exe", L"SystemSettings.exe", L"Taskmgr.exe",
-        L"AnlikKlip.exe", L"Discord.exe", L"DiscordPTB.exe", L"DiscordCanary.exe",
-        L"chrome.exe", L"msedge.exe", L"firefox.exe", L"opera.exe", L"brave.exe",
-        L"Code.exe", L"Antigravity.exe", L"Cursor.exe", L"devenv.exe", L"WindowsTerminal.exe",
-        L"cmd.exe", L"powershell.exe", L"pwsh.exe", L"notepad.exe", L"Taskmgr.exe",
-        L"Spotify.exe", L"obs64.exe", L"vlc.exe", L"mpv.exe",
-        L"steam.exe", L"steamwebhelper.exe", L"EpicGamesLauncher.exe",
-        L"RiotClientServices.exe", L"RiotClientUx.exe"
-    };
-    for (const wchar_t* ig : kIgnored) {
-        if (_wcsicmp(exeName, ig) == 0) return true;
-    }
-    return false;
-}
-
-std::wstring GetExeFullPathForHwnd(HWND hwnd) {
-    if (!hwnd) return {};
-    DWORD pid = 0;
-    GetWindowThreadProcessId(hwnd, &pid);
-    if (!pid) return {};
-    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!hProc) return {};
-    wchar_t path[MAX_PATH] = {};
-    DWORD len = MAX_PATH;
-    std::wstring full;
-    if (QueryFullProcessImageNameW(hProc, 0, path, &len) && len > 0) {
-        full.assign(path, len);
-    }
-    CloseHandle(hProc);
-    return full;
-}
-
-std::wstring ToLowerWide(std::wstring s) {
-    for (wchar_t& c : s) c = static_cast<wchar_t>(towlower(c));
-    return s;
-}
-
-std::string DetectGameFromInstallPath(const std::wstring& fullPath) {
-    if (fullPath.empty()) return {};
-    std::wstring lower = ToLowerWide(fullPath);
-
-    // Skip crash handlers / launchers / anti-cheat helpers
-    if (lower.find(L"crashreport") != std::wstring::npos ||
-        lower.find(L"unitycrashhandler") != std::wstring::npos ||
-        lower.find(L"easyanticheat") != std::wstring::npos ||
-        lower.find(L"battleye") != std::wstring::npos ||
-        lower.find(L"redist") != std::wstring::npos ||
-        lower.find(L"wallpaper_engine") != std::wstring::npos ||
-        lower.find(L"soundpad") != std::wstring::npos ||
-        lower.find(L"lossless scaling") != std::wstring::npos ||
-        lower.find(L"obs studio") != std::wstring::npos ||
-        lower.find(L"blender") != std::wstring::npos) {
-        return {};
-    }
-
-    static constexpr const wchar_t* kMarkers[] = {
-        L"\\steamapps\\common\\",
-        L"\\epic games\\",
-        L"\\riot games\\",
-        L"\\xboxgames\\",
-        L"\\gog galaxy\\games\\"
-    };
-
-    for (const wchar_t* marker : kMarkers) {
-        size_t pos = lower.find(marker);
-        if (pos == std::wstring::npos) continue;
-        size_t start = pos + wcslen(marker);
-        size_t end = fullPath.find_first_of(L"\\/", start);
-        if (end == std::wstring::npos || end <= start) continue;
-        std::wstring folder = fullPath.substr(start, end - start);
-        std::wstring fl = ToLowerWide(folder);
-        if (fl == L"steamworks shared" || fl == L"riot client" || fl == L"launcher" ||
-            fl == L"directxredist" || fl == L"wallpaper engine") {
-            return {};
-        }
-        if (fl == L"garrysmod") return "Garry's Mod";
-        if (fl == L"elden ring") return "Elden Ring";
-        if (folder.size() > 36) folder.resize(36);
-        return WideToUtf8(folder);
-    }
-    return {};
-}
-
-std::string KnownGameFromWindow(HWND hwnd, std::wstring* outExeName = nullptr) {
-    std::wstring fullPath = GetExeFullPathForHwnd(hwnd);
-    if (fullPath.empty()) return {};
-    size_t sl = fullPath.find_last_of(L"\\/");
-    std::wstring exeName = (sl != std::wstring::npos) ? fullPath.substr(sl + 1) : fullPath;
-    if (outExeName) *outExeName = exeName;
-    if (exeName.empty()) return {};
-
-    auto eq = [&](const wchar_t* s) { return _wcsicmp(exeName.c_str(), s) == 0; };
-    if (eq(L"ApplicationFrameHost.exe")) {
-        wchar_t title[256] = {};
-        if (GetWindowTextW(hwnd, title, 256) > 0 && wcscmp(title, L"Roblox") == 0) {
-            return "Roblox";
-        }
-        return {};
-    }
-    if (IsIgnoredNonGameExe(exeName.c_str())) return {};
-
-    if (eq(L"RobloxPlayerBeta.exe") || eq(L"RobloxStudioBeta.exe") || eq(L"RobloxPlayerLauncher.exe")) return "Roblox";
-    if (eq(L"VALORANT-Win64-Shipping.exe") || eq(L"VALORANT.exe")) return "Valorant";
-    if (eq(L"League of Legends.exe")) return "League of Legends";
-    if (eq(L"cs2.exe") || eq(L"csgo.exe")) return "Counter-Strike 2";
-    if (eq(L"osu!.exe")) return "osu!";
-    if (eq(L"javaw.exe") || eq(L"Minecraft.Windows.exe")) {
-        wchar_t title[256] = {};
-        if (GetWindowTextW(hwnd, title, 256) > 0) {
-            std::wstring wt(title);
-            if (wt.find(L"Minecraft") != std::wstring::npos || wt.find(L"Lunar") != std::wstring::npos ||
-                wt.find(L"Badlion") != std::wstring::npos || wt.find(L"Feather") != std::wstring::npos) {
-                return "Minecraft";
-            }
-        }
-        return eq(L"Minecraft.Windows.exe") ? "Minecraft" : std::string{};
-    }
-    if (eq(L"FortniteClient-Win64-Shipping.exe")) return "Fortnite";
-    if (eq(L"r5apex.exe") || eq(L"r5apex_dx12.exe")) return "Apex Legends";
-    if (eq(L"GTA5.exe") || eq(L"FiveM.exe") || eq(L"FiveM_GTAProcess.exe")) return eq(L"GTA5.exe") ? "GTA V" : "FiveM";
-    if (eq(L"RocketLeague.exe")) return "Rocket League";
-    if (eq(L"Overwatch.exe")) return "Overwatch 2";
-    if (eq(L"dota2.exe")) return "Dota 2";
-    if (eq(L"TslGame.exe")) return "PUBG";
-    if (eq(L"RainbowSix.exe") || eq(L"RainbowSix_BE.exe") || eq(L"RainbowSix_Vulkan.exe")) return "Rainbow Six Siege";
-
-    // Automatically detect any Steam / Epic / Riot / Xbox / GOG game from its install folder
-    return DetectGameFromInstallPath(fullPath);
-}
-
-std::string DetectActiveGameNameUtf8() {
-    HWND fg = GetForegroundWindow();
-    std::wstring fgExe;
-    if (fg) {
-        std::string known = KnownGameFromWindow(fg, &fgExe);
-        if (!known.empty()) return known;
-
-        // Fallback: only report unrecognized foreground executables if true fullscreen (no caption)
-        if (!fgExe.empty() && !IsIgnoredNonGameExe(fgExe.c_str())) {
-            LONG_PTR style = GetWindowLongPtrW(fg, GWL_STYLE);
-            if ((style & WS_CAPTION) == 0) {
-                RECT wr{}, mr{};
-                HMONITOR hMon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
-                MONITORINFO mi{};
-                mi.cbSize = sizeof(mi);
-                if (GetWindowRect(fg, &wr) && GetMonitorInfoW(hMon, &mi)) {
-                    mr = mi.rcMonitor;
-                    int ww = wr.right - wr.left;
-                    int wh = wr.bottom - wr.top;
-                    int mw = mr.right - mr.left;
-                    int mh = mr.bottom - mr.top;
-                    if (mw > 0 && mh > 0 && ww >= mw && wh >= mh) {
-                        size_t dot = fgExe.find_last_of(L'.');
-                        std::wstring stem = (dot != std::wstring::npos) ? fgExe.substr(0, dot) : fgExe;
-                        if (stem.size() > 28) stem.resize(28);
-                        return WideToUtf8(stem);
-                    }
-                }
-            }
-        }
-    }
-
-    // If foreground window is a non-game app (e.g. user Alt-Tabbed to Discord), still detect running visible games
-    std::string bgGame;
-    EnumWindows([](HWND hwnd, LPARAM lParam) -> BOOL {
-        if (!IsWindowVisible(hwnd)) return TRUE;
-        std::string g = KnownGameFromWindow(hwnd);
-        if (!g.empty()) {
-            *reinterpret_cast<std::string*>(lParam) = std::move(g);
-            return FALSE;
-        }
-        return TRUE;
-    }, reinterpret_cast<LPARAM>(&bgGame));
-    return bgGame;
 }
 
 const char* kAppIconUrl = "https://raw.githubusercontent.com/Aphelioxe/anlik-klip/main/assets/anlikklip.png";
@@ -429,7 +243,7 @@ void DiscordRpc::ThreadMain() {
         if (stateProvider_) st = stateProvider_();
         (void)st;
 
-        std::string gameName = DetectActiveGameNameUtf8();
+        std::string gameName = DetectActiveGameNameUtf8(true);
         const std::string curKey = !gameName.empty() ? ("G:" + gameName) : "IDLE";
         if (curKey != lastPayloadKey) {
             char body[1536] = {};

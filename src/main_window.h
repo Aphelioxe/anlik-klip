@@ -139,7 +139,7 @@ private:
     HBRUSH brCard_ = nullptr;
     HBRUSH brInput_ = nullptr;
 
-    int activeTab_ = 0; // 0 = Kliplerim, 1 = Montaj, 2 = Ayarlar
+    int activeTab_ = 0; // 0 = Kliplerim, 1 = Montaj, 2 = Ayarlar, 3 = Oyun Süreleri
     int hoverBtnId_ = 0;
     int pressedBtnId_ = 0;
     int hoverCardIdx_ = -1;
@@ -161,11 +161,12 @@ private:
     double animPhase_ = 0.0;
     float tabAnimT_ = 1.0f;
     int tabAnimDir_ = 1;
-    float tabIndicatorY_ = 118.0f;
+    float tabIndicatorY_ = 114.0f;
     float TabPillY() const {
-        if (activeTab_ == 0) return favOnly_ ? 160.0f : 118.0f;
-        if (activeTab_ == 1) return 202.0f;
-        return 244.0f;
+        if (activeTab_ == 0) return favOnly_ ? 152.0f : 114.0f;
+        if (activeTab_ == 1) return 190.0f;
+        if (activeTab_ == 3) return 228.0f;
+        return 266.0f;
     }
     bool trackingMouse_ = false;
     std::vector<UiButtonRect> customButtons_;
@@ -292,6 +293,8 @@ private:
     std::vector<std::wstring> montagePaths_;
     int montageLibScroll_ = 0;
     int montageQueueScroll_ = 0;
+    int gameStatsScroll_ = 0;
+    void PaintGameStatsTab(void* gPtr, int cw, int ch);
     bool montageFade_ = true;
     bool montageVertical916_ = false;
     double montageSpeed_ = 1.0;

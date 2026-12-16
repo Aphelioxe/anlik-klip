@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <ctime>
 
 #ifndef EM_SETCUEBANNER
 #define EM_SETCUEBANNER 0x1501
@@ -379,6 +380,7 @@ MainWindow::~MainWindow() {
     if (hwnd_) {
         KillTimer(hwnd_, TIMER_MIC_METER_ID);
         KillTimer(hwnd_, TIMER_UI_ANIM_ID);
+        KillTimer(hwnd_, TIMER_GAME_TIME_ID);
         DestroyWindow(hwnd_);
         hwnd_ = nullptr;
     }
@@ -768,7 +770,7 @@ void MainWindow::UpdateGalleryControlVisibility() {
 }
 
 void MainWindow::SwitchTab(int tabIndex) {
-    int nextTab = std::max(0, std::min(2, tabIndex));
+    int nextTab = std::max(0, std::min(3, tabIndex));
     if (nextTab != 1 && studioOpen_) {
         CloseStudio();
     }
@@ -791,6 +793,8 @@ void MainWindow::SwitchTab(int tabIndex) {
         SendMessageW(hwnd_, WM_SETREDRAW, TRUE, 0);
         if (activeTab_ == 2) SetTimer(hwnd_, TIMER_MIC_METER_ID, 120, nullptr);
         else KillTimer(hwnd_, TIMER_MIC_METER_ID);
+        if (activeTab_ == 3) SetTimer(hwnd_, TIMER_GAME_TIME_ID, 5000, nullptr);
+        else KillTimer(hwnd_, TIMER_GAME_TIME_ID);
         if (changed) SetTimer(hwnd_, TIMER_UI_ANIM_ID, 10, nullptr);
         RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
     }
@@ -2390,7 +2394,7 @@ void MainWindow::PaintWindow(HDC targetDc) {
                 g.DrawString(badge.c_str(), -1, &fSmall,
                     Gdiplus::RectF((float)(rc.right - S(40)), (float)(rc.top + S(8)), (float)S(30), (float)S(20)),
                     &sfCenter, &tb);
-            } else if (id == BTN_TAB_CLIPS || id == BTN_TAB_FAVS || id == BTN_TAB_MONTAGE || id == BTN_TAB_SETTINGS) {
+            } else if (id == BTN_TAB_CLIPS || id == BTN_TAB_FAVS || id == BTN_TAB_MONTAGE || id == BTN_TAB_GAMES || id == BTN_TAB_SETTINGS) {
                 g.DrawString(label.c_str(), -1, &fBold,
                     Gdiplus::RectF((float)rc.left + S(14), (float)rc.top, (float)(rc.right - rc.left - S(20)), (float)(rc.bottom - rc.top)),
                     &sfLeft, &tb);
@@ -2405,11 +2409,11 @@ void MainWindow::PaintWindow(HDC targetDc) {
         {
             float targetY = TabPillY();
             float pillY = tabIndicatorY_ + (targetY - tabIndicatorY_) * tabAnimT_;
-            FillRoundRectGrad(g, (float)S(16), (float)S(static_cast<int>(pillY)), (float)S(188), (float)S(36), (float)S(9),
+            FillRoundRectGrad(g, (float)S(16), (float)S(static_cast<int>(pillY)), (float)S(188), (float)S(34), (float)S(9),
                 Gc(37, 99, 235, 70), Gc(99, 102, 241, 40));
-            StrokeRoundRect(g, (float)S(16), (float)S(static_cast<int>(pillY)), (float)S(188), (float)S(36), (float)S(9),
+            StrokeRoundRect(g, (float)S(16), (float)S(static_cast<int>(pillY)), (float)S(188), (float)S(34), (float)S(9),
                 Gc(96, 165, 250, 170));
-            FillRoundRect(g, (float)S(20), (float)S(static_cast<int>(pillY) + 8), (float)S(3), (float)S(20), 1.5f, Gc(56, 189, 248));
+            FillRoundRect(g, (float)S(20), (float)S(static_cast<int>(pillY) + 7), (float)S(3), (float)S(20), 1.5f, Gc(56, 189, 248));
         }
 
         // Sidebar tabs
@@ -2419,25 +2423,31 @@ void MainWindow::PaintWindow(HDC targetDc) {
         }
         wchar_t cntStr[16] = {};
         swprintf(cntStr, 16, L"%zu", clips_.size() - favCnt);
-        addBtn(BTN_TAB_CLIPS, 16, 118, 188, 36, L"Kliplerim",
+        addBtn(BTN_TAB_CLIPS, 16, 114, 188, 34, L"Kliplerim",
             Gc(0, 0, 0, 0), Gc(34, 45, 70, 140),
             Gc(0, 0, 0, 0), true, false, cntStr);
         wchar_t favCntStr[16] = {};
         if (favCnt > 0) swprintf(favCntStr, 16, L"%zu", favCnt);
-        addBtn(BTN_TAB_FAVS, 16, 160, 188, 36, L"Favori Kliplerim",
+        addBtn(BTN_TAB_FAVS, 16, 152, 188, 34, L"Favori Kliplerim",
             Gc(0, 0, 0, 0), Gc(34, 45, 70, 140),
             Gc(0, 0, 0, 0), true, false, favCntStr);
         wchar_t mntCntStr[16] = {};
         if (!montagePaths_.empty()) swprintf(mntCntStr, 16, L"%zu", montagePaths_.size());
-        addBtn(BTN_TAB_MONTAGE, 16, 202, 188, 36, L"Montaj",
+        addBtn(BTN_TAB_MONTAGE, 16, 190, 188, 34, L"Montaj",
             Gc(0, 0, 0, 0), Gc(34, 45, 70, 140),
             Gc(0, 0, 0, 0), true, false, mntCntStr);
-        addBtn(BTN_TAB_SETTINGS, 16, 244, 188, 36, L"Ayarlar",
+        wchar_t gtBadge[16] = {};
+        auto gtStats = app_.GetGamePlayStats();
+        if (!gtStats.empty()) swprintf(gtBadge, 16, L"%zu", gtStats.size());
+        addBtn(BTN_TAB_GAMES, 16, 228, 188, 34, L"Oyun Süreleri",
+            Gc(0, 0, 0, 0), Gc(34, 45, 70, 140),
+            Gc(0, 0, 0, 0), true, false, gtBadge);
+        addBtn(BTN_TAB_SETTINGS, 16, 266, 188, 34, L"Ayarlar",
             Gc(0, 0, 0, 0), Gc(34, 45, 70, 140),
             Gc(0, 0, 0, 0), true, false);
 
         if (updateAvailable_) {
-            RECT urc{ S(16), S(294), S(16 + 188), S(294 + 36) };
+            RECT urc{ S(16), S(308), S(16 + 188), S(308 + 34) };
             customButtons_.push_back({ BTN_SIDE_UPDATE, urc, true });
             bool uHov = (hoverBtnId_ == BTN_SIDE_UPDATE);
             bool uPrs = (pressedBtnId_ == BTN_SIDE_UPDATE);
@@ -3126,6 +3136,9 @@ void MainWindow::PaintWindow(HDC targetDc) {
         } else if (activeTab_ == 1) {
             // ================= TAB 1: MONTAJ & STUDIO LANDING =================
             PaintMontajLanding(&g, cw, ch);
+        } else if (activeTab_ == 3) {
+            // ================= TAB 3: OYUN SÜRELERİ =================
+            PaintGameStatsTab(&g, cw, ch);
         } else {
             // ================= TAB 2: AYARLAR =================
             const int sox = settingsOffsetX_;
@@ -3371,6 +3384,8 @@ LRESULT MainWindow::OnMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             if (wParam == TIMER_PLAYER_ID) {
                 if (studioOpen_) UpdateStudioMetrics();
                 else UpdatePlayerMetrics();
+            } else if (wParam == TIMER_GAME_TIME_ID && activeTab_ == 3) {
+                InvalidateRect(hwnd_, nullptr, FALSE);
             } else if (wParam == TIMER_MIC_METER_ID && activeTab_ == 2) {
                 RECT mrc{ S(590) + settingsOffsetX_, S(220), S(892) + settingsOffsetX_, S(245) };
                 InvalidateRect(hwnd_, &mrc, FALSE);
@@ -4027,6 +4042,11 @@ LRESULT MainWindow::OnMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                     montageQueueScroll_ = std::max(0, montageQueueScroll_ + step);
                 }
                 InvalidateRect(hwnd_, nullptr, FALSE);
+            } else if (activeTab_ == 3) {
+                int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+                int step = (delta > 0) ? -1 : 1;
+                gameStatsScroll_ = std::max(0, gameStatsScroll_ + step);
+                InvalidateRect(hwnd_, nullptr, FALSE);
             }
             return 0;
 
@@ -4181,6 +4201,10 @@ LRESULT MainWindow::OnMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                         case BTN_TAB_MONTAGE:
                             SwitchTab(1);
                             RefreshClips();
+                            break;
+                        case BTN_TAB_GAMES:
+                            gameStatsScroll_ = 0;
+                            SwitchTab(3);
                             break;
                         case BTN_TAB_SETTINGS: SwitchTab(2); break;
                         case BTN_MNT_OPEN_STUDIO: OpenStudio(true); break;
@@ -5138,4 +5162,177 @@ void MainWindow::ShowDarkComboDropdown(HWND comboHwnd, RECT anchorClientRc) {
             reinterpret_cast<LPARAM>(comboHwnd));
     }
     InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+namespace {
+std::wstring Utf8ToWideLocal(const std::string& u8) {
+    if (u8.empty()) return {};
+    int n = MultiByteToWideChar(CP_UTF8, 0, u8.data(), static_cast<int>(u8.size()), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring out(static_cast<size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, u8.data(), static_cast<int>(u8.size()), out.data(), n);
+    return out;
+}
+
+std::wstring FormatPlayDuration(int64_t totalSec) {
+    if (totalSec < 60) {
+        wchar_t b[32]; swprintf(b, 32, L"%lld sn", static_cast<long long>(totalSec)); return b;
+    }
+    int64_t mins = totalSec / 60;
+    int64_t hrs = mins / 60;
+    mins %= 60;
+    wchar_t b[64];
+    if (hrs > 0) swprintf(b, 64, L"%lld sa %lld dk", static_cast<long long>(hrs), static_cast<long long>(mins));
+    else swprintf(b, 64, L"%lld dk", static_cast<long long>(mins));
+    return b;
+}
+
+std::wstring FormatLastPlayed(int64_t epoch, bool now) {
+    if (now) return L"Şu an aktif";
+    if (epoch <= 0) return L"-";
+    std::time_t tt = static_cast<std::time_t>(epoch);
+    std::tm lt{};
+    if (localtime_s(&lt, &tt) != 0) return L"-";
+    wchar_t b[64];
+    swprintf(b, 64, L"Son: %02d.%02d.%04d %02d:%02d",
+        lt.tm_mday, lt.tm_mon + 1, lt.tm_year + 1900, lt.tm_hour, lt.tm_min);
+    return b;
+}
+} // namespace
+
+void MainWindow::PaintGameStatsTab(void* gPtr, int cw, int ch) {
+    using namespace ui;
+    auto& g = *reinterpret_cast<Gdiplus::Graphics*>(gPtr);
+
+    Gdiplus::Font fTitle(L"Segoe UI", 16.0f, Gdiplus::FontStyleBold);
+    Gdiplus::Font fBold(L"Segoe UI", 10.5f, Gdiplus::FontStyleBold);
+    Gdiplus::Font fSmall(L"Segoe UI", 8.5f, Gdiplus::FontStyleRegular);
+
+    Gdiplus::SolidBrush brText(Gc(242, 246, 252));
+    Gdiplus::SolidBrush brMuted(Gc(148, 163, 184));
+    Gdiplus::SolidBrush brGreen(Gc(110, 231, 183));
+    Gdiplus::SolidBrush brBlue(Gc(147, 197, 253));
+
+    Gdiplus::StringFormat sfLeft;
+    sfLeft.SetAlignment(Gdiplus::StringAlignmentNear);
+    sfLeft.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+    sfLeft.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
+    sfLeft.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+
+    Gdiplus::StringFormat sfRight;
+    sfRight.SetAlignment(Gdiplus::StringAlignmentFar);
+    sfRight.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+
+    Gdiplus::StringFormat sfCenter;
+    sfCenter.SetAlignment(Gdiplus::StringAlignmentCenter);
+    sfCenter.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+
+    auto stats = app_.GetGamePlayStats();
+    std::string activeGame = app_.GetCurrentPlayingGame();
+    int64_t totalAllSec = 0;
+    int64_t maxSec = 1;
+    for (const auto& s : stats) {
+        totalAllSec += s.totalSeconds;
+        if (s.totalSeconds > maxSec) maxSec = s.totalSeconds;
+    }
+
+    const int leftX = S(242);
+    const int bodyW = std::max(S(500), cw - leftX - S(26));
+
+    g.DrawString(L"Oyun Süreleri", -1, &fTitle,
+        Gdiplus::RectF((float)leftX, (float)S(14), (float)S(260), (float)S(28)), &sfLeft, &brText);
+    g.DrawString(L"Steam, Epic Games, Riot Games, Xbox, GOG ve bilindik oyunlar otomatik sayılır.", -1, &fSmall,
+        Gdiplus::RectF((float)leftX, (float)S(42), (float)bodyW, (float)S(18)), &sfLeft, &brMuted);
+
+    {
+        wchar_t totTxt[64];
+        swprintf(totTxt, 64, L"Toplam: %ls", FormatPlayDuration(totalAllSec).c_str());
+        int bw = S(160);
+        int bx = leftX + bodyW - bw;
+        FillRoundRect(g, (float)bx, (float)S(16), (float)bw, (float)S(26), (float)S(13), Gc(28, 36, 54));
+        StrokeRoundRect(g, (float)bx, (float)S(16), (float)bw, (float)S(26), (float)S(13), Gc(59, 130, 246, 130));
+        g.DrawString(totTxt, -1, &fSmall, Gdiplus::RectF((float)bx, (float)S(16), (float)bw, (float)S(26)), &sfCenter, &brBlue);
+
+        wchar_t cntTxt[32];
+        swprintf(cntTxt, 32, L"%zu Oyun", stats.size());
+        int cw2 = S(84);
+        int cx2 = bx - cw2 - S(8);
+        FillRoundRect(g, (float)cx2, (float)S(16), (float)cw2, (float)S(26), (float)S(13), Gc(28, 36, 54));
+        StrokeRoundRect(g, (float)cx2, (float)S(16), (float)cw2, (float)S(26), (float)S(13), Gdiplus::Color(255, 54, 70, 102));
+        g.DrawString(cntTxt, -1, &fSmall, Gdiplus::RectF((float)cx2, (float)S(16), (float)cw2, (float)S(26)), &sfCenter, &brText);
+    }
+
+    int listTop = S(72);
+    if (!activeGame.empty()) {
+        FillRoundRect(g, (float)leftX, (float)listTop, (float)bodyW, (float)S(38), (float)S(10), Gc(20, 46, 36));
+        StrokeRoundRect(g, (float)leftX, (float)listTop, (float)bodyW, (float)S(38), (float)S(10), Gc(52, 211, 153, 150));
+        std::wstring liveMsg = L"●  Şu an oynuyor: " + Utf8ToWideLocal(activeGame) +
+            L"  (" + FormatPlayDuration(app_.GetCurrentGameSessionSeconds()) + L")";
+        g.DrawString(liveMsg.c_str(), -1, &fBold,
+            Gdiplus::RectF((float)(leftX + S(14)), (float)listTop, (float)(bodyW - S(28)), (float)S(38)), &sfLeft, &brGreen);
+        listTop += S(48);
+    }
+
+    const int viewH = std::max(S(120), ch - listTop - S(24));
+    if (stats.empty()) {
+        FillRoundRect(g, (float)leftX, (float)listTop, (float)bodyW, (float)S(140), (float)S(12), Gc(16, 21, 33));
+        StrokeRoundRect(g, (float)leftX, (float)listTop, (float)bodyW, (float)S(140), (float)S(12), Gc(44, 56, 80));
+        g.DrawString(L"Henüz kaydedilmiş oyun süresi yok.", -1, &fBold,
+            Gdiplus::RectF((float)leftX, (float)(listTop + S(36)), (float)bodyW, (float)S(26)), &sfCenter, &brText);
+        g.DrawString(L"Steam, Epic Games, Riot Games, Roblox, osu!, Minecraft veya diğer oyunları açtığında süre burada otomatik birikecek.", -1, &fSmall,
+            Gdiplus::RectF((float)(leftX + S(24)), (float)(listTop + S(68)), (float)(bodyW - S(48)), (float)S(36)), &sfCenter, &brMuted);
+        return;
+    }
+
+    const int rowH = S(64);
+    const int rowGap = S(10);
+    const int visibleRows = std::max(1, viewH / (rowH + rowGap));
+    const int maxScroll = std::max(0, static_cast<int>(stats.size()) - visibleRows);
+    if (gameStatsScroll_ > maxScroll) gameStatsScroll_ = maxScroll;
+    if (gameStatsScroll_ < 0) gameStatsScroll_ = 0;
+
+    g.SetClip(Gdiplus::Rect(leftX - S(2), listTop - S(2), bodyW + S(4), viewH + S(4)));
+    int y = listTop;
+    for (size_t i = static_cast<size_t>(gameStatsScroll_); i < stats.size(); ++i) {
+        if (y + rowH > listTop + viewH + S(10)) break;
+        const auto& s = stats[i];
+
+        FillRoundRect(g, (float)leftX, (float)y, (float)bodyW, (float)rowH, (float)S(10),
+            s.playingNow ? Gc(19, 34, 42) : Gc(16, 21, 33));
+        StrokeRoundRect(g, (float)leftX, (float)y, (float)bodyW, (float)rowH, (float)S(10),
+            s.playingNow ? Gc(52, 211, 153, 140) : Gc(44, 56, 80));
+
+        wchar_t rankBuf[16];
+        swprintf(rankBuf, 16, L"#%zu", i + 1);
+        Gdiplus::Color rankBg = (i == 0) ? Gc(180, 125, 18) : ((i == 1) ? Gc(71, 85, 105) : ((i == 2) ? Gc(146, 64, 14) : Gc(28, 36, 54)));
+        FillRoundRect(g, (float)(leftX + S(12)), (float)(y + S(16)), (float)S(34), (float)S(30), (float)S(8), rankBg);
+        g.DrawString(rankBuf, -1, &fBold,
+            Gdiplus::RectF((float)(leftX + S(12)), (float)(y + S(16)), (float)S(34), (float)S(30)), &sfCenter, &brText);
+
+        std::wstring gName = Utf8ToWideLocal(s.gameName);
+        g.DrawString(gName.c_str(), -1, &fBold,
+            Gdiplus::RectF((float)(leftX + S(58)), (float)(y + S(10)), (float)(bodyW - S(240)), (float)S(22)), &sfLeft, &brText);
+
+        std::wstring lastTxt = FormatLastPlayed(s.lastPlayedEpoch, s.playingNow);
+        g.DrawString(lastTxt.c_str(), -1, &fSmall,
+            Gdiplus::RectF((float)(leftX + S(58)), (float)(y + S(32)), (float)(bodyW - S(240)), (float)S(18)),
+            &sfLeft, s.playingNow ? &brGreen : &brMuted);
+
+        std::wstring durTxt = FormatPlayDuration(s.totalSeconds);
+        g.DrawString(durTxt.c_str(), -1, &fBold,
+            Gdiplus::RectF((float)(leftX + bodyW - S(180)), (float)(y + S(10)), (float)S(164), (float)S(24)),
+            &sfRight, s.playingNow ? &brGreen : &brBlue);
+
+        float frac = std::max(0.03f, std::min(1.0f, static_cast<float>(s.totalSeconds) / static_cast<float>(maxSec)));
+        float barX = static_cast<float>(leftX + S(58));
+        float barW = static_cast<float>(bodyW - S(74));
+        float barY = static_cast<float>(y + rowH - S(9));
+        FillRoundRect(g, barX, barY, barW, (float)S(4), 2.0f, Gc(28, 36, 54));
+        FillRoundRectGrad(g, barX, barY, barW * frac, (float)S(4), 2.0f,
+            s.playingNow ? Gc(52, 211, 153) : Gc(59, 130, 246),
+            s.playingNow ? Gc(16, 185, 129) : Gc(99, 102, 241));
+
+        y += rowH + rowGap;
+    }
+    g.ResetClip();
 }
