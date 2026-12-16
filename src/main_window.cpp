@@ -5241,8 +5241,6 @@ void MainWindow::PaintGameStatsTab(void* gPtr, int cw, int ch) {
 
     g.DrawString(L"Oyun Süreleri", -1, &fTitle,
         Gdiplus::RectF((float)leftX, (float)S(14), (float)S(260), (float)S(28)), &sfLeft, &brText);
-    g.DrawString(L"Steam, Epic Games, Riot Games, Xbox, GOG ve bilindik oyunlar otomatik sayılır.", -1, &fSmall,
-        Gdiplus::RectF((float)leftX, (float)S(42), (float)bodyW, (float)S(18)), &sfLeft, &brMuted);
 
     {
         wchar_t totTxt[64];
@@ -5262,7 +5260,7 @@ void MainWindow::PaintGameStatsTab(void* gPtr, int cw, int ch) {
         g.DrawString(cntTxt, -1, &fSmall, Gdiplus::RectF((float)cx2, (float)S(16), (float)cw2, (float)S(26)), &sfCenter, &brText);
     }
 
-    int listTop = S(72);
+    int listTop = S(54);
     if (!activeGame.empty()) {
         FillRoundRect(g, (float)leftX, (float)listTop, (float)bodyW, (float)S(38), (float)S(10), Gc(20, 46, 36));
         StrokeRoundRect(g, (float)leftX, (float)listTop, (float)bodyW, (float)S(38), (float)S(10), Gc(52, 211, 153, 150));
