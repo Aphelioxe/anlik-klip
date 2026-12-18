@@ -2339,7 +2339,7 @@ void MainWindow::PaintWindow(HDC targetDc) {
         StrokeRoundRect(g, (float)S(166), (float)S(27), (float)S(38), (float)S(18), (float)S(9), Gc(96, 165, 250, 125));
         {
             Gdiplus::SolidBrush brVer(Gc(147, 197, 253));
-            g.DrawString(L"v1.4", -1, &fSmall, Gdiplus::RectF((float)S(166), (float)S(27), (float)S(38), (float)S(18)), &sfCenter, &brVer);
+            g.DrawString(L"v1.4.1", -1, &fSmall, Gdiplus::RectF((float)S(164), (float)S(27), (float)S(42), (float)S(18)), &sfCenter, &brVer);
         }
 
         // Live status capsule with animated pulse halo
