@@ -80,7 +80,10 @@ bool ExtractJsonStringAfter(const std::string& json, size_t startPos, size_t end
         char c = json[p++];
         if (c == '\\' && p < endPos) {
             char esc = json[p++];
-            if (esc == 'u' && p + 4 <= endPos) p += 4;
+            if (esc == 'n') outVal.push_back('\n');
+            else if (esc == 'r') outVal.push_back('\r');
+            else if (esc == 't') outVal.push_back('\t');
+            else if (esc == 'u' && p + 4 <= endPos) p += 4;
             else outVal.push_back(esc);
         } else if (c == '"') {
             return true;
@@ -91,13 +94,41 @@ bool ExtractJsonStringAfter(const std::string& json, size_t startPos, size_t end
     return false;
 }
 
+std::string CleanMarkdownNotes(const std::string& md) {
+    std::string out;
+    out.reserve(md.size());
+    size_t i = 0;
+    while (i < md.size()) {
+        if (md[i] == '*' && i + 1 < md.size() && md[i + 1] == '*') {
+            i += 2;
+            continue;
+        }
+        if (md[i] == '#' && (i == 0 || md[i - 1] == '\n')) {
+            while (i < md.size() && (md[i] == '#' || md[i] == ' ')) ++i;
+            continue;
+        }
+        if (md[i] == '\n' && (out.empty() || out.back() != '\r')) {
+            out += "\r\n";
+            ++i;
+            continue;
+        }
+        out.push_back(md[i++]);
+    }
+    return out;
+}
+
 bool ParseLatestReleaseJson(const std::string& json, std::string& outTag,
-                            std::string& outHtmlUrl, std::string& outSha256) {
+                            std::string& outHtmlUrl, std::string& outBody, std::string& outSha256) {
     outTag.clear();
     outHtmlUrl.clear();
+    outBody.clear();
     outSha256.clear();
     ExtractJsonStringAfter(json, 0, json.size(), "tag_name", outTag);
     ExtractJsonStringAfter(json, 0, json.size(), "html_url", outHtmlUrl);
+    std::string rawBody;
+    if (ExtractJsonStringAfter(json, 0, json.size(), "body", rawBody)) {
+        outBody = CleanMarkdownNotes(rawBody);
+    }
 
     size_t pos = 0;
     while (pos < json.size()) {
@@ -214,6 +245,11 @@ std::wstring AppUpdater::LatestTag() const {
     return tagName_;
 }
 
+std::wstring AppUpdater::ReleaseNotes() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return releaseNotes_;
+}
+
 void AppUpdater::OpenReleasePage() const {
     std::wstring url;
     {
@@ -236,19 +272,21 @@ void AppUpdater::CheckAsync(HWND targetHwnd, UINT msgId) {
             std::string json;
             if (ComputeFileSha256Hex(exePath, localSha) &&
                 HttpGetString(L"https://api.github.com/repos/Aphelioxe/anlik-klip/releases/latest", json)) {
-                std::string tag, htmlUrl, remoteSha;
-                if (ParseLatestReleaseJson(json, tag, htmlUrl, remoteSha) &&
-                    !remoteSha.empty() && remoteSha != localSha) {
+                std::string tag, htmlUrl, bodyText, remoteSha;
+                if (ParseLatestReleaseJson(json, tag, htmlUrl, bodyText, remoteSha)) {
                     {
                         std::lock_guard<std::mutex> lk(mu_);
                         tagName_ = Utf8ToWide(tag);
+                        releaseNotes_ = Utf8ToWide(bodyText);
                         if (htmlUrl.rfind("https://", 0) == 0) {
                             releasePageUrl_ = Utf8ToWide(htmlUrl);
                         }
                     }
-                    available_.store(true);
-                    found = true;
-                    Logger::Log("AppUpdater: update available (%s)", tag.c_str());
+                    if (!remoteSha.empty() && remoteSha != localSha) {
+                        available_.store(true);
+                        found = true;
+                        Logger::Log("AppUpdater: update available (%s)", tag.c_str());
+                    }
                 }
             }
         }

@@ -4251,8 +4251,7 @@ LRESULT MainWindow::OnMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                         case BTN_SIDE_UPDATE:
                         case BTN_SET_CHECK_UPDATE:
                             if (updateAvailable_) {
-                                updater_.OpenReleasePage();
-                                SetFooterMessage(L"GitHub Releases sayfası tarayıcıda açıldı.");
+                                ShowUpdateNotesModal();
                             } else if (!updateChecking_) {
                                 updateChecking_ = true;
                                 updater_.CheckAsync(hwnd_, ui::WM_MW_UPDATE_STATE);
@@ -5379,4 +5378,193 @@ void MainWindow::PaintGameStatsTab(void* gPtr, int cw, int ch) {
         y += rowH + rowGap;
     }
     g.ResetClip();
+}
+
+void MainWindow::ShowUpdateNotesModal() {
+    struct UpdModalState {
+        MainWindow* mw = nullptr;
+        HWND dlg = nullptr;
+        HWND edt = nullptr;
+        HWND btnDl = nullptr;
+        HWND btnClose = nullptr;
+        HBRUSH brBg = nullptr;
+        HBRUSH brEdit = nullptr;
+        HFONT fFont = nullptr;
+        HFONT fBold = nullptr;
+        std::wstring tag;
+        std::wstring notes;
+        bool done = false;
+    } st{ this };
+
+    st.tag = updater_.LatestTag();
+    st.notes = updater_.ReleaseNotes();
+    if (st.notes.empty()) {
+        st.notes = L"Yeni sürüm GitHub Releases sayfasında yayınlandı.";
+    }
+    st.brBg = CreateSolidBrush(RGB(16, 20, 29));
+    st.brEdit = CreateSolidBrush(RGB(22, 28, 42));
+    st.fFont = CreateFontW(-MulDiv(9, static_cast<int>(dpi_), 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+    st.fBold = CreateFontW(-MulDiv(10, static_cast<int>(dpi_), 72), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+
+    static const wchar_t* kUpdCls = L"AnlikKlipUpdateNotesModal";
+    static bool updReg = false;
+    if (!updReg) {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = [](HWND h, UINT m, WPARAM wp, LPARAM lp) -> LRESULT {
+            auto* s = reinterpret_cast<UpdModalState*>(GetWindowLongPtrW(h, GWLP_USERDATA));
+            if (m == WM_NCCREATE) {
+                auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
+                s = reinterpret_cast<UpdModalState*>(cs->lpCreateParams);
+                SetWindowLongPtrW(h, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(s));
+            }
+            if (!s) return DefWindowProcW(h, m, wp, lp);
+            switch (m) {
+                case WM_ERASEBKGND: return 1;
+                case WM_PAINT: {
+                    PAINTSTRUCT ps{};
+                    HDC hdc = BeginPaint(h, &ps);
+                    RECT rc{}; GetClientRect(h, &rc);
+                    Gdiplus::Graphics g(hdc);
+                    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+                    Gdiplus::SolidBrush bg(Gdiplus::Color(255, 16, 20, 29));
+                    g.FillRectangle(&bg, 0, 0, rc.right, rc.bottom);
+
+                    Gdiplus::FontFamily ff(L"Segoe UI");
+                    Gdiplus::Font fTitle(&ff, 12.5f, Gdiplus::FontStyleBold, Gdiplus::UnitPoint);
+                    Gdiplus::Font fSub(&ff, 9.5f, Gdiplus::FontStyleBold, Gdiplus::UnitPoint);
+                    Gdiplus::SolidBrush brTxt(Gdiplus::Color(255, 240, 244, 255));
+                    Gdiplus::SolidBrush brGreen(Gdiplus::Color(255, 110, 231, 183));
+                    Gdiplus::StringFormat sfL;
+                    sfL.SetAlignment(Gdiplus::StringAlignmentNear);
+                    sfL.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+
+                    std::wstring head = L"Yeni Güncelleme Hazır";
+                    if (!s->tag.empty()) head += L" (" + s->tag + L")";
+                    g.DrawString(head.c_str(), -1, &fTitle,
+                        Gdiplus::RectF((float)s->mw->S(20), (float)s->mw->S(14), (float)(rc.right - s->mw->S(40)), (float)s->mw->S(26)),
+                        &sfL, &brTxt);
+                    g.DrawString(L"Ne Eklendi?", -1, &fSub,
+                        Gdiplus::RectF((float)s->mw->S(20), (float)s->mw->S(44), (float)(rc.right - s->mw->S(40)), (float)s->mw->S(22)),
+                        &sfL, &brGreen);
+
+                    ui::StrokeRoundRect(g, (float)s->mw->S(18), (float)s->mw->S(68),
+                        (float)(rc.right - s->mw->S(36)), (float)(rc.bottom - s->mw->S(130)),
+                        (float)s->mw->S(8), Gdiplus::Color(255, 48, 62, 92));
+                    EndPaint(h, &ps);
+                    return 0;
+                }
+                case WM_CTLCOLORSTATIC:
+                case WM_CTLCOLOREDIT: {
+                    HDC hdc = reinterpret_cast<HDC>(wp);
+                    SetTextColor(hdc, RGB(230, 236, 248));
+                    SetBkColor(hdc, RGB(22, 28, 42));
+                    return reinterpret_cast<LRESULT>(s->brEdit);
+                }
+                case WM_DRAWITEM: {
+                    auto* dis = reinterpret_cast<const DRAWITEMSTRUCT*>(lp);
+                    if (dis && dis->CtlType == ODT_BUTTON) {
+                        bool isDl = (dis->CtlID == 7101);
+                        bool prs = (dis->itemState & ODS_SELECTED) != 0;
+                        COLORREF bgCol = isDl ? (prs ? RGB(21, 128, 61) : RGB(22, 163, 74))
+                                              : (prs ? RGB(44, 54, 72) : RGB(30, 38, 54));
+                        HBRUSH b = CreateSolidBrush(bgCol);
+                        FillRect(dis->hDC, &dis->rcItem, b);
+                        DeleteObject(b);
+                        HPEN p = CreatePen(PS_SOLID, 1, isDl ? RGB(74, 222, 128) : RGB(56, 70, 96));
+                        HGDIOBJ oldP = SelectObject(dis->hDC, p);
+                        HGDIOBJ oldB = SelectObject(dis->hDC, GetStockObject(NULL_BRUSH));
+                        Rectangle(dis->hDC, dis->rcItem.left, dis->rcItem.top, dis->rcItem.right, dis->rcItem.bottom);
+                        SelectObject(dis->hDC, oldB);
+                        SelectObject(dis->hDC, oldP);
+                        DeleteObject(p);
+                        wchar_t txt[64] = {};
+                        GetWindowTextW(dis->hwndItem, txt, 64);
+                        SetBkMode(dis->hDC, TRANSPARENT);
+                        SetTextColor(dis->hDC, RGB(245, 248, 255));
+                        RECT tr = dis->rcItem;
+                        DrawTextW(dis->hDC, txt, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                        return TRUE;
+                    }
+                    break;
+                }
+                case WM_COMMAND:
+                    if (LOWORD(wp) == 7101) {
+                        s->mw->updater_.OpenReleasePage();
+                        s->mw->SetFooterMessage(L"GitHub Releases sayfası tarayıcıda açıldı.");
+                        return 0;
+                    }
+                    if (LOWORD(wp) == 7102 || LOWORD(wp) == IDCANCEL) {
+                        DestroyWindow(h);
+                        return 0;
+                    }
+                    break;
+                case WM_CLOSE:
+                    DestroyWindow(h);
+                    return 0;
+                case WM_DESTROY:
+                    s->done = true;
+                    return 0;
+            }
+            return DefWindowProcW(h, m, wp, lp);
+        };
+        wc.hInstance = hInst_;
+        wc.lpszClassName = kUpdCls;
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        RegisterClassExW(&wc);
+        updReg = true;
+    }
+
+    const int w = S(500);
+    const int h = S(360);
+    RECT pr{}; GetWindowRect(hwnd_, &pr);
+    const int x = pr.left + ((pr.right - pr.left) - w) / 2;
+    const int y = pr.top + ((pr.bottom - pr.top) - h) / 2;
+
+    EnableWindow(hwnd_, FALSE);
+    st.dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, kUpdCls, L"Güncelleme Notları",
+        WS_POPUP | WS_CAPTION | WS_SYSMENU,
+        x, y, w, h, hwnd_, nullptr, hInst_, &st);
+    ApplyDarkTitleBarAndControls(st.dlg);
+
+    RECT cr{}; GetClientRect(st.dlg, &cr);
+    st.edt = CreateWindowExW(0, L"EDIT", st.notes.c_str(),
+        WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
+        S(22), S(72), cr.right - S(44), cr.bottom - S(138),
+        st.dlg, nullptr, hInst_, nullptr);
+    SendMessageW(st.edt, WM_SETFONT, reinterpret_cast<WPARAM>(st.fFont), TRUE);
+
+    st.btnDl = CreateWindowExW(0, L"BUTTON", L"GitHub'dan İndir",
+        WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
+        cr.right - S(268), cr.bottom - S(48), S(156), S(34),
+        st.dlg, reinterpret_cast<HMENU>(7101), hInst_, nullptr);
+    SendMessageW(st.btnDl, WM_SETFONT, reinterpret_cast<WPARAM>(st.fBold), TRUE);
+
+    st.btnClose = CreateWindowExW(0, L"BUTTON", L"Kapat",
+        WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
+        cr.right - S(104), cr.bottom - S(48), S(86), S(34),
+        st.dlg, reinterpret_cast<HMENU>(7102), hInst_, nullptr);
+    SendMessageW(st.btnClose, WM_SETFONT, reinterpret_cast<WPARAM>(st.fBold), TRUE);
+
+    ShowWindow(st.dlg, SW_SHOWNORMAL);
+
+    MSG msg{};
+    while (!st.done && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+            DestroyWindow(st.dlg);
+            continue;
+        }
+        if (IsDialogMessageW(st.dlg, &msg)) continue;
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    EnableWindow(hwnd_, TRUE);
+    SetForegroundWindow(hwnd_);
+    if (st.fFont) DeleteObject(st.fFont);
+    if (st.fBold) DeleteObject(st.fBold);
+    if (st.brBg) DeleteObject(st.brBg);
+    if (st.brEdit) DeleteObject(st.brEdit);
 }

@@ -295,6 +295,7 @@ private:
     int montageQueueScroll_ = 0;
     int gameStatsScroll_ = 0;
     void PaintGameStatsTab(void* gPtr, int cw, int ch);
+    void ShowUpdateNotesModal();
     bool montageFade_ = true;
     bool montageVertical916_ = false;
     double montageSpeed_ = 1.0;

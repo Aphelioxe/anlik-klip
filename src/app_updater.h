@@ -24,6 +24,7 @@ public:
 
     bool IsUpdateAvailable() const { return available_.load(); }
     std::wstring LatestTag() const;
+    std::wstring ReleaseNotes() const;
 
 private:
     std::atomic<bool> stop_{false};
@@ -32,6 +33,7 @@ private:
 
     mutable std::mutex mu_;
     std::wstring tagName_;
+    std::wstring releaseNotes_;
     std::wstring releasePageUrl_ = L"https://github.com/Aphelioxe/anlik-klip/releases/latest";
 
     std::thread checkThread_;
