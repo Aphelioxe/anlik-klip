@@ -9,6 +9,7 @@
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mfreadwrite.h>
+#include <shlobj.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -197,6 +198,12 @@ const wchar_t* GetClipSoundName(int preset) {
 }
 
 std::wstring GetCustomSoundsDir() {
+    PWSTR localApp = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &localApp)) && localApp) {
+        std::wstring dir = std::wstring(localApp) + L"\\AnlikKlip\\sesler";
+        CoTaskMemFree(localApp);
+        return dir;
+    }
     return GetExeDirectory() + L"\\sesler";
 }
 
