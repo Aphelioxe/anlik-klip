@@ -14,6 +14,7 @@
 #include <mfobjects.h>
 #include <propvarutil.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <shobjidl.h>
 #include <algorithm>
 #include <cmath>
@@ -2593,8 +2594,14 @@ void MainWindow::PaintWindow(HDC targetDc) {
             }
             addBtnPx(BTN_PLY_BACK, S(242), S(18), S(114), S(34), L"←  Kliplere", Gc(28, 34, 47), Gc(40, 49, 68), Gc(54, 66, 90), !trimBusy_);
             g.DrawString(playerClipTitle_.c_str(), -1, &fBold,
-                Gdiplus::RectF((float)S(364), (float)S(18), (float)std::max(S(140), cw - S(816)), (float)S(34)), &sfLeft, &brText);
+                Gdiplus::RectF((float)S(364), (float)S(18), (float)std::max(S(90), cw - S(898)), (float)S(34)), &sfLeft, &brText);
 
+            bool fileCopiedNow = (GetTickCount64() < copyFeedbackUntilMs_);
+            addBtnPx(BTN_PLY_COPY_FILE, cw - S(526), S(18), S(76), S(34),
+                fileCopiedNow ? L"✓ Kopya" : L"Kopyala",
+                fileCopiedNow ? Gc(22, 101, 52) : Gc(28, 34, 47),
+                fileCopiedNow ? Gc(21, 128, 61) : Gc(40, 49, 68),
+                fileCopiedNow ? Gc(74, 222, 128, 160) : Gc(52, 64, 86), !trimBusy_);
             addBtnPx(BTN_PLY_SHARE, cw - S(444), S(18), S(82), S(34), uploadBusy_ ? L"Yükleniyor" : L"Link Al",
                 Gc(28, 34, 47), Gc(40, 49, 68), Gc(52, 64, 86), !trimBusy_ && !uploadBusy_);
             addBtnPx(BTN_PLY_FAV, cw - S(356), S(18), S(74), S(34), curFav ? L"★ Fav" : L"☆ Fav",
@@ -4398,6 +4405,48 @@ LRESULT MainWindow::OnMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                         case BTN_PLY_BACK: CloseEmbeddedPlayer(); break;
                         case BTN_PLY_FAV: ToggleFavoriteForViewIdx(); break;
                         case BTN_PLY_SHARE: ShareSelected(); break;
+                        case BTN_PLY_COPY_FILE: {
+                            if (!playerClipPath_.empty() && OpenClipboard(hwnd_)) {
+                                EmptyClipboard();
+                                const size_t pathChars = playerClipPath_.size();
+                                const size_t bytesNeeded = sizeof(DROPFILES) + (pathChars + 2) * sizeof(wchar_t);
+                                HGLOBAL hDrop = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytesNeeded);
+                                if (hDrop) {
+                                    auto* df = static_cast<DROPFILES*>(GlobalLock(hDrop));
+                                    if (df) {
+                                        df->pFiles = sizeof(DROPFILES);
+                                        df->fWide = TRUE;
+                                        wchar_t* dst = reinterpret_cast<wchar_t*>(reinterpret_cast<BYTE*>(df) + sizeof(DROPFILES));
+                                        memcpy(dst, playerClipPath_.c_str(), pathChars * sizeof(wchar_t));
+                                        dst[pathChars] = L'\0';
+                                        dst[pathChars + 1] = L'\0';
+                                        GlobalUnlock(hDrop);
+                                        if (!SetClipboardData(CF_HDROP, hDrop)) GlobalFree(hDrop);
+                                    } else {
+                                        GlobalFree(hDrop);
+                                    }
+                                }
+                                UINT cfDropEff = RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT);
+                                if (cfDropEff) {
+                                    HGLOBAL hEff = GlobalAlloc(GMEM_MOVEABLE, sizeof(DWORD));
+                                    if (hEff) {
+                                        auto* eff = static_cast<DWORD*>(GlobalLock(hEff));
+                                        if (eff) {
+                                            *eff = DROPEFFECT_COPY;
+                                            GlobalUnlock(hEff);
+                                            if (!SetClipboardData(cfDropEff, hEff)) GlobalFree(hEff);
+                                        } else {
+                                            GlobalFree(hEff);
+                                        }
+                                    }
+                                }
+                                CloseClipboard();
+                                copyFeedbackUntilMs_ = GetTickCount64() + 1600;
+                                SetFooterMessage(L"Klip dosyası panoya kopyalandı (Ctrl+V ile yapıştırabilirsiniz).");
+                                InvalidateRect(hwnd_, nullptr, FALSE);
+                            }
+                            break;
+                        }
                         case BTN_PLY_RENAME: RenameSelected(); break;
                         case BTN_PLY_FOLDER: RevealSelected(); break;
                         case BTN_PLY_DELETE: DeleteSelected(); break;

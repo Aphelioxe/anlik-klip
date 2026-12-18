@@ -73,6 +73,7 @@ enum CustomBtnId {
     BTN_PLY_BACK = 50,
     BTN_PLY_FAV,
     BTN_PLY_SHARE,
+    BTN_PLY_COPY_FILE,
     BTN_PLY_RENAME,
     BTN_PLY_FOLDER,
     BTN_PLY_DELETE,
