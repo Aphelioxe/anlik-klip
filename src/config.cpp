@@ -12,6 +12,17 @@ std::wstring GetExeDirectory() {
     return (pos != std::wstring::npos) ? s.substr(0, pos) : L".";
 }
 
+std::wstring GetPersistentDataDir() {
+    PWSTR localApp = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &localApp)) && localApp) {
+        std::wstring dir = std::wstring(localApp) + L"\\AnlikKlip";
+        CoTaskMemFree(localApp);
+        EnsureDirectoryExists(dir);
+        return dir;
+    }
+    return GetExeDirectory();
+}
+
 std::wstring GetDefaultOutputDirectory() {
     return GetExeDirectory() + L"\\klipler";
 }

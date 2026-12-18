@@ -75,24 +75,16 @@ void EnsureDesktopShortcutOnce() {
     }
 }
 
-std::wstring GetPersistentDataDir() {
-    PWSTR localApp = nullptr;
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &localApp)) && localApp) {
-        std::wstring dir = std::wstring(localApp) + L"\\AnlikKlip";
-        CoTaskMemFree(localApp);
-        EnsureDirectoryExists(dir);
-        return dir;
-    }
-    return GetExeDirectory();
-}
-
 void MigrateLegacySettingsIfNeeded(const std::wstring& exeDir, const std::wstring& dataDir) {
     if (_wcsicmp(exeDir.c_str(), dataDir.c_str()) == 0) return;
-    std::wstring dstIni = dataDir + L"\\settings.ini";
-    std::wstring srcIni = exeDir + L"\\settings.ini";
-    if (GetFileAttributesW(dstIni.c_str()) == INVALID_FILE_ATTRIBUTES &&
-        GetFileAttributesW(srcIni.c_str()) != INVALID_FILE_ATTRIBUTES) {
-        CopyFileW(srcIni.c_str(), dstIni.c_str(), TRUE);
+    const wchar_t* filesToMigrate[] = { L"settings.ini", L"favoriler.txt", L"klip_linkleri.txt" };
+    for (const wchar_t* fname : filesToMigrate) {
+        std::wstring dst = dataDir + L"\\" + fname;
+        std::wstring src = exeDir + L"\\" + fname;
+        if (GetFileAttributesW(dst.c_str()) == INVALID_FILE_ATTRIBUTES &&
+            GetFileAttributesW(src.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            CopyFileW(src.c_str(), dst.c_str(), TRUE);
+        }
     }
 
     std::wstring srcSnd = exeDir + L"\\sesler\\*.wav";

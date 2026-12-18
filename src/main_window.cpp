@@ -82,7 +82,6 @@ enum NativeCtrlId {
     ID_CHK_MOBILE_SYNC,
     ID_BTN_MOBILE_QR,
     ID_BTN_APPLY,
-    ID_BTN_UNINSTALL_APP,
     ID_BTN_EXIT_APP,
 
     ID_CTX_PLAY = 4001,
@@ -761,9 +760,8 @@ void MainWindow::CreateControls() {
     chkMobileSync_ = makeChk(L"Telefon Aktarımı (Wi-Fi)", 620, 432, 148, 22, ID_CHK_MOBILE_SYNC);
     btnShowQr_ = make(L"BUTTON", L"QR Kod / Bağlan", BS_OWNERDRAW | WS_TABSTOP, 772, 429, 110, 26, ID_BTN_MOBILE_QR);
 
-    btnApply_ = make(L"BUTTON", L"Ayarları Kaydet ve Uygula", BS_OWNERDRAW | WS_TABSTOP, 242, 540, 214, 38, ID_BTN_APPLY);
-    btnUninstallApp_ = make(L"BUTTON", L"Anlık Klibi Kaldır", BS_OWNERDRAW | WS_TABSTOP, 464, 540, 212, 38, ID_BTN_UNINSTALL_APP);
-    btnExitApp_ = make(L"BUTTON", L"Uygulamayı Tamamen Kapat", BS_OWNERDRAW | WS_TABSTOP, 684, 540, 214, 38, ID_BTN_EXIT_APP);
+    btnApply_ = make(L"BUTTON", L"Ayarları Kaydet ve Uygula", BS_OWNERDRAW | WS_TABSTOP, 242, 540, 224, 38, ID_BTN_APPLY);
+    btnExitApp_ = make(L"BUTTON", L"Uygulamayı Tamamen Kapat", BS_OWNERDRAW | WS_TABSTOP, 674, 540, 224, 38, ID_BTN_EXIT_APP);
 }
 
 void MainWindow::UpdateGalleryControlVisibility() {
@@ -3733,7 +3731,7 @@ LRESULT MainWindow::OnMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             bool disabled = (dis->itemState & ODS_DISABLED) != 0;
             bool pressed = (dis->itemState & ODS_SELECTED) != 0;
-            bool isMainAction = (dis->CtlID == ID_BTN_APPLY || dis->CtlID == ID_BTN_UNINSTALL_APP || dis->CtlID == ID_BTN_EXIT_APP);
+            bool isMainAction = (dis->CtlID == ID_BTN_APPLY || dis->CtlID == ID_BTN_EXIT_APP);
 
             Gdiplus::Graphics bgG(hdc);
             bgG.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
@@ -3752,10 +3750,6 @@ LRESULT MainWindow::OnMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 topCol = pressed ? Gc(30, 64, 175) : Gc(59, 130, 246);
                 botCol = pressed ? Gc(29, 78, 216) : Gc(37, 99, 235);
                 brdCol = Gc(147, 197, 253, 180);
-            } else if (dis->CtlID == ID_BTN_UNINSTALL_APP) {
-                topCol = pressed ? Gc(120, 53, 15) : Gc(146, 64, 14, 190);
-                botCol = pressed ? Gc(92, 40, 12) : Gc(113, 48, 12, 190);
-                brdCol = Gc(251, 191, 36, 150);
             } else if (dis->CtlID == ID_BTN_EXIT_APP) {
                 topCol = pressed ? Gc(127, 29, 29) : Gc(185, 28, 28);
                 botCol = pressed ? Gc(100, 22, 22) : Gc(139, 24, 24);
@@ -4774,44 +4768,6 @@ LRESULT MainWindow::OnMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                     SetFooterMessage(L"Ayarlar kaydedildi ve uygulandı.");
                     break;
                 }
-                case ID_BTN_UNINSTALL_APP: {
-                    int ans = MessageBoxW(hwnd_,
-                        L"Anlık Klip kaldırılsın mı?\n\nMasaüstü kısayolu, Windows başlangıç kaydı ve bu AnlıkKlip.exe dosyası silinecek.\n(Klipleriniz ve ayarlarınız silinmez.)",
-                        L"Anlık Klibi Kaldır", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
-                    if (ans == IDYES) {
-                        HKEY hkRun = nullptr;
-                        if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_WRITE, &hkRun) == ERROR_SUCCESS) {
-                            RegDeleteValueW(hkRun, L"AnlikKlip");
-                            RegCloseKey(hkRun);
-                        }
-                        RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\AnlikKlip");
-
-                        PWSTR deskDir = nullptr;
-                        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Desktop, 0, nullptr, &deskDir)) && deskDir) {
-                            std::wstring lnkPath = std::wstring(deskDir) + L"\\Anlık Klip.lnk";
-                            CoTaskMemFree(deskDir);
-                            DeleteFileW(lnkPath.c_str());
-                        }
-
-                        wchar_t exePath[MAX_PATH] = {};
-                        if (GetModuleFileNameW(nullptr, exePath, MAX_PATH)) {
-                            std::wstring cmd = L"cmd.exe /c ping -n 2 127.0.0.1 >nul & del /f /q \"" + std::wstring(exePath) + L"\"";
-                            std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
-                            cmdBuf.push_back(L'\0');
-                            STARTUPINFOW si{};
-                            si.cb = sizeof(si);
-                            si.dwFlags = STARTF_USESHOWWINDOW;
-                            si.wShowWindow = SW_HIDE;
-                            PROCESS_INFORMATION pi{};
-                            if (CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-                                CloseHandle(pi.hThread);
-                                CloseHandle(pi.hProcess);
-                            }
-                        }
-                        if (cb_.onExitRequested) cb_.onExitRequested();
-                    }
-                    break;
-                }
                 case ID_BTN_EXIT_APP:
                     if (cb_.onExitRequested) cb_.onExitRequested();
                     break;
@@ -5442,11 +5398,10 @@ void MainWindow::ShowUpdateNotesModal() {
 
     st.tag = updater_.LatestTag();
     st.notes =
+        L"• Favori Klipler & Linkler Kalıcı Hale Getirildi: Favorileriniz ve paylaşım linkleriniz artık ayarlarınızla birlikte %LOCALAPPDATA%\\AnlikKlip altında saklanır; yeni sürüme geçerken favori klipleriniz normal klibe dönüşmez.\r\n\r\n"
+        L"• Sorunsuz Sürüm Geçişi: Yeni sürüm başlatıldığında açık eski süreç otomatik kapatılır, masaüstü kısayolu ve başlangıç kaydı güncellenir (Ayarlar'daki kaldırma butonu kaldırıldı).\r\n\r\n"
         L"• Klipleri Dosya Olarak Kopyala (Ctrl + V): Oynatıcı üst çubuğundaki 'Kopyala' butonuyla klibi doğrudan dosya olarak panoya kopyalayıp Discord'a veya klasöre yapıştırabilirsiniz.\r\n\r\n"
-        L"• Oyun Süreleri Sekmesi: Steam, Epic Games, Riot Games, Xbox, GOG ve bilindik oyunlardaki oynama sürelerinizi otomatik takip eder (güncellemelerde sıfırlanmaz).\r\n\r\n"
-        L"• Favori Kliplerim Sekmesi: Favori klipleriniz için ayrı sekme ve sayaç rozeti.\r\n\r\n"
-        L"• Bildirim Sesi Seçenekleri: 5 yerleşik bildirim sesi, %0–%200 ses ayarı ve sürükle-bırak ile özel MP3/WAV ekleme.\r\n\r\n"
-        L"• Ayarlar & Güncelleme Koruması: Tüm ayarlarınız (%LOCALAPPDATA%\\AnlikKlip) yeni sürümlerde otomatik korunur.";
+        L"• Oyun Süreleri Sekmesi: Steam, Epic Games, Riot Games, Xbox, GOG ve bilindik oyunlardaki oynama sürelerinizi otomatik takip eder (güncellemelerde sıfırlanmaz).";
     st.brBg = CreateSolidBrush(RGB(16, 20, 29));
     st.brEdit = CreateSolidBrush(RGB(22, 28, 42));
     st.fFont = CreateFontW(-MulDiv(9, static_cast<int>(dpi_), 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,

@@ -42,6 +42,7 @@ struct AppConfig {
 };
 
 std::wstring GetExeDirectory();
+std::wstring GetPersistentDataDir();
 std::wstring GetDefaultOutputDirectory();
 bool EnsureDirectoryExists(const std::wstring& dir);
 

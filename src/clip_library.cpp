@@ -121,7 +121,7 @@ void InvalidateClipMetadata(const std::wstring& path) {
 }
 
 std::wstring GetFavoritesFilePath() {
-    return GetExeDirectory() + L"\\favoriler.txt";
+    return GetPersistentDataDir() + L"\\favoriler.txt";
 }
 
 std::unordered_set<std::wstring> LoadFavorites(const std::wstring& favPath) {
@@ -178,7 +178,7 @@ void UpdateFavoriteOnRename(const std::wstring& favPath, const std::wstring& old
 }
 
 std::wstring GetClipLinksFilePath() {
-    return GetExeDirectory() + L"\\klip_linkleri.txt";
+    return GetPersistentDataDir() + L"\\klip_linkleri.txt";
 }
 
 static bool SaveClipLinks(const std::wstring& linksPath, const std::unordered_map<std::wstring, std::wstring>& links) {

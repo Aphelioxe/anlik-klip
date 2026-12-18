@@ -526,7 +526,6 @@ private:
     HWND chkMobileSync_ = nullptr;
     HWND btnShowQr_ = nullptr;
     HWND btnApply_ = nullptr;
-    HWND btnUninstallApp_ = nullptr;
     HWND btnExitApp_ = nullptr;
 
     void ShowMobileQrModal();
