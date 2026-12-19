@@ -162,7 +162,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
     const std::wstring exeDir = GetExeDirectory();
     const std::wstring dataDir = GetPersistentDataDir();
     MigrateLegacySettingsIfNeeded(exeDir, dataDir);
-    Logger::Init(exeDir + L"\\diag.log");
+    Logger::Init(dataDir + L"\\diag.log");
     Logger::Log("AnlikKlip starting");
 
     const bool startMinimized = (cmdLine && wcsstr(cmdLine, L"--minimized") != nullptr);
