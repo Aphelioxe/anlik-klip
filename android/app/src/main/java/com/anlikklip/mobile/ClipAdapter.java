@@ -196,7 +196,7 @@ public class ClipAdapter extends RecyclerView.Adapter<ClipAdapter.Holder> {
             if (!selectionMode) {
                 selectionMode = true;
             }
-            toggleSelection(item.fileName);
+            toggleSelection(itemOf(holder, item).fileName);
             return true;
         });
 

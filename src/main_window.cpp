@@ -2342,7 +2342,8 @@ void MainWindow::PaintWindow(HDC targetDc, const RECT& dirty) {
     const int ch = client.bottom - client.top;
     if (cw <= 0 || ch <= 0) return;
 
-    if (!memDc_ || memW_ != cw || memH_ != ch) {
+    const bool freshBack = (!memDc_ || memW_ != cw || memH_ != ch);
+    if (freshBack) {
         FreeBackbuffer();
         memDc_ = CreateCompatibleDC(targetDc);
         BITMAPINFO bmi{};
@@ -2359,6 +2360,7 @@ void MainWindow::PaintWindow(HDC targetDc, const RECT& dirty) {
         memW_ = cw;
         memH_ = ch;
     }
+    const RECT paintDirty = freshBack ? client : dirty;
     HDC memDc = memDc_;
 
     // Static backdrop, rendered once per back buffer size (fullscreen overpaints everything)
@@ -2421,7 +2423,7 @@ void MainWindow::PaintWindow(HDC targetDc, const RECT& dirty) {
     } else {
         // Draw only the invalid region; an HDC clip survives g.ResetClip()
         const int savedDc = SaveDC(memDc);
-        IntersectClipRect(memDc, dirty.left, dirty.top, dirty.right, dirty.bottom);
+        IntersectClipRect(memDc, paintDirty.left, paintDirty.top, paintDirty.right, paintDirty.bottom);
         if (!playerFullscreen_) BitBlt(memDc, 0, 0, cw, ch, bgDc_, 0, 0, SRCCOPY);
         {
         Gdiplus::Graphics g(memDc);
@@ -5575,10 +5577,10 @@ void MainWindow::ShowUpdateNotesModal() {
 
     st.tag = updater_.LatestTag();
     st.notes =
-        L"• Favori Klipler & Linkler Kalıcı Hale Getirildi: Favorileriniz ve paylaşım linkleriniz artık ayarlarınızla birlikte %LOCALAPPDATA%\\AnlikKlip altında saklanır; yeni sürüme geçerken favori klipleriniz normal klibe dönüşmez.\r\n\r\n"
-        L"• Sorunsuz Sürüm Geçişi: Yeni sürüm başlatıldığında açık eski süreç otomatik kapatılır, masaüstü kısayolu ve başlangıç kaydı güncellenir (Ayarlar'daki kaldırma butonu kaldırıldı).\r\n\r\n"
-        L"• Klipleri Dosya Olarak Kopyala (Ctrl + V): Oynatıcı üst çubuğundaki 'Kopyala' butonuyla klibi doğrudan dosya olarak panoya kopyalayıp Discord'a veya klasöre yapıştırabilirsiniz.\r\n\r\n"
-        L"• Oyun Süreleri Sekmesi: Steam, Epic Games, Riot Games, Xbox, GOG ve bilindik oyunlardaki oynama sürelerinizi otomatik takip eder (güncellemelerde sıfırlanmaz).";
+        L"• Web Aktarımı XSS & Güvenlik Düzeltmesi: Telefon Aktarımı web sayfasında klip adıyla kod çalıştırma (XSS) açığı tamamen kapatıldı (innerHTML ve satır içi script kaldırıldı, sıkı CSP /app.js eklendi). Ayrıca PIN deneme sınırı (429), Host doğrulaması ve CORS kısıtlaması getirildi.\r\n\r\n"
+        L"• Android APK Güvenliği: Sunucudan gelen dosya adları/boyutları için yol koruma (path traversal), PIN'in yalnızca HTTP başlığında gönderilmesi, ağ değişikliğinde otomatik bağlantının kesilmesi ve yedeklemeden PIN hariç tutma eklendi.\r\n\r\n"
+        L"• Windows & Medya Koruması: DLL'lerin yalnızca System32'den yüklenmesi, yönetici modunda açılan klasör ve linklerin normal kullanıcı yetkisiyle açılması ve bozuk MP4 boyut sınırları eklendi.\r\n\r\n"
+        L"• Performans İyileştirmeleri: Arka plan GPU/CPU kullanımı düşürüldü, galeri ve stüdyo çizimi hızlandırıldı.";
     st.brBg = CreateSolidBrush(RGB(16, 20, 29));
     st.brEdit = CreateSolidBrush(RGB(22, 28, 42));
     st.fFont = CreateFontW(-MulDiv(9, static_cast<int>(dpi_), 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,

@@ -45,7 +45,7 @@ constexpr ULONGLONG kGlobalWindowMs = 10 * 60 * 1000;   // ...per this window
 #define AK_SECURITY_HEADERS \
     "X-Content-Type-Options: nosniff\r\n" \
     "Referrer-Policy: no-referrer\r\n" \
-    "Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; " \
+    "Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; " \
     "connect-src 'self'; img-src 'self'; media-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n"
 
 bool IsLocalNetworkAddress(uint32_t ipHost) {
@@ -62,7 +62,11 @@ bool IsAllowedHost(const std::string& host, uint16_t port) {
     const size_t col = host.rfind(':');
     if (col != std::string::npos) {
         name = host.substr(0, col);
-        hostPort = strtoul(host.c_str() + col + 1, nullptr, 10);
+        const char* pstr = host.c_str() + col + 1;
+        if (!*pstr || !isdigit(static_cast<unsigned char>(*pstr))) return false;
+        char* end = nullptr;
+        hostPort = strtoul(pstr, &end, 10);
+        if (!end || *end != '\0') return false;
     }
     if (hostPort != port || name.empty()) return false;
     in_addr ip{};
@@ -250,8 +254,9 @@ video{width:100%;border-radius:10px;margin-top:8px;background:#000}
 <h1>Anlık Klip</h1><div class="sub" id="st">PC bağlantısı için PIN girin</div>
 <div class="row"><input id="pin" placeholder="6 haneli PIN" inputmode="numeric"><button id="go">Bağlan</button></div>
 <div id="list"></div>
-<script>
-const p=new URLSearchParams(location.search).get('pin')||localStorage.getItem('ak_pin')||'';
+<script src="/app.js"></script></body></html>)HTML";
+
+const char kMobileWebJs[] = R"JS(const p=new URLSearchParams(location.search).get('pin')||localStorage.getItem('ak_pin')||'';
 document.getElementById('pin').value=p;
 document.getElementById('go').addEventListener('click',load);
 // Keep the PIN out of the address bar and browser history.
@@ -282,7 +287,7 @@ async function load(){
 function prev(btn,u){const c=btn.closest('.card');let v=c.querySelector('video');
 if(v){v.remove();return;} v=document.createElement('video');v.controls=true;v.playsInline=true;v.src=u;c.appendChild(v);v.play();}
 if(p)load();
-</script></body></html>)HTML";
+)JS";
 
 } // namespace
 
@@ -797,6 +802,11 @@ void MobileSyncServer::HandleHttpClient(uintptr_t sockVal, uint32_t peerIp) {
     if (path == "/" || path == "/index.html") {
         SendHttpResponse(s, 200, "OK", "text/html; charset=utf-8",
             (method == "HEAD") ? std::string() : std::string(kMobileWebHtml));
+        return;
+    }
+    if (path == "/app.js") {
+        SendHttpResponse(s, 200, "OK", "application/javascript; charset=utf-8",
+            (method == "HEAD") ? std::string() : std::string(kMobileWebJs));
         return;
     }
 
