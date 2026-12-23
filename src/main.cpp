@@ -109,6 +109,8 @@ void MigrateLegacySettingsIfNeeded(const std::wstring& exeDir, const std::wstrin
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
+    // Later DLL loads by name come from System32 only, never from the exe folder.
+    SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
     const bool isRestarted = (cmdLine && wcsstr(cmdLine, L"--restarted") != nullptr);
     wchar_t myExe[MAX_PATH] = {};
     GetModuleFileNameW(nullptr, myExe, MAX_PATH);

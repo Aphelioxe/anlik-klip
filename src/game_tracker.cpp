@@ -2,6 +2,7 @@
 #include "config.h" // EnsureDirectoryExists
 #include "com_ptr.h" // Logger
 
+#include <unordered_set>
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -205,17 +206,30 @@ std::string DetectActiveGameNameUtf8(bool allowFullscreenFallback) {
     }
 
     // Check visible top-level windows too (so Alt-Tabbing to Discord/browser still detects the running game)
-    std::string bgGame;
+    struct EnumState {
+        std::string game;
+        std::unordered_set<DWORD> rejected; // bu taramada oyun olmadığı anlaşılan süreçler
+    } st;
     EnumWindows([](HWND hwnd, LPARAM lParam) -> BOOL {
         if (!IsWindowVisible(hwnd)) return TRUE;
-        std::string g = KnownGameFromWindow(hwnd);
+        auto& state = *reinterpret_cast<EnumState*>(lParam);
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hwnd, &pid);
+        if (state.rejected.count(pid)) return TRUE;
+        std::wstring exe;
+        std::string g = KnownGameFromWindow(hwnd, &exe);
         if (!g.empty()) {
-            *reinterpret_cast<std::string*>(lParam) = std::move(g);
+            state.game = std::move(g);
             return FALSE;
         }
+        // Sonucu pencere başlığına bağlı süreçlerde her pencereye ayrı bakılır
+        if (_wcsicmp(exe.c_str(), L"ApplicationFrameHost.exe") != 0 && _wcsicmp(exe.c_str(), L"javaw.exe") != 0 &&
+            _wcsicmp(exe.c_str(), L"Minecraft.Windows.exe") != 0) {
+            state.rejected.insert(pid);
+        }
         return TRUE;
-    }, reinterpret_cast<LPARAM>(&bgGame));
-    return bgGame;
+    }, reinterpret_cast<LPARAM>(&st));
+    return st.game;
 }
 
 GameTracker::~GameTracker() {

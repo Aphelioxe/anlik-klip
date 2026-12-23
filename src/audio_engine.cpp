@@ -151,6 +151,7 @@ struct WasapiStream {
     bool isLoopback = false;
     bool isProcessLoopback = false;
     DWORD excludedPid = 0;
+    HANDLE excludedProc = nullptr; // hariç tutulan süreç yaşıyor mu diye bakmak için
 
     // Resampler state for non-48kHz sources
     double resamplePos = 0.0;
@@ -169,6 +170,8 @@ struct WasapiStream {
         active = false;
         isProcessLoopback = false;
         excludedPid = 0;
+        if (excludedProc) CloseHandle(excludedProc);
+        excludedProc = nullptr;
         resamplePos = 0.0;
         prevSample = {0.0f, 0.0f};
     }
@@ -224,7 +227,7 @@ struct WasapiStream {
             LPCWSTR, REFIID, PROPVARIANT*, IActivateAudioInterfaceCompletionHandler*, IActivateAudioInterfaceAsyncOperation**);
 
         HMODULE mmdev = GetModuleHandleW(L"mmdevapi.dll");
-        if (!mmdev) mmdev = LoadLibraryW(L"mmdevapi.dll");
+        if (!mmdev) mmdev = LoadLibraryExW(L"mmdevapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (!mmdev) return false;
         auto fnActivate = reinterpret_cast<FnActivateAudioInterfaceAsync>(
             GetProcAddress(mmdev, "ActivateAudioInterfaceAsync"));
@@ -330,6 +333,7 @@ struct WasapiStream {
         isLoopback = true;
         isProcessLoopback = true;
         excludedPid = excludePid;
+        excludedProc = OpenProcess(SYNCHRONIZE, FALSE, excludePid); // nullptr ise eskisi gibi taranır
         deviceId = kVadProcessLoopback;
         client = newClient;
         capture = newCap;
@@ -885,17 +889,27 @@ void AudioEngine::ThreadMain(int64_t masterStartQpc, std::wstring micDeviceId) {
         timer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
     }
 
-    auto drainTrackOutput = [](IMFTransform* enc, DWORD bufSz, auto&& pushFn) {
+    // Her iz için tek çıkış örneği; yalnızca bu iş parçacığı kullanır
+    struct TrackOutput {
+        ComPtr<IMFSample> sample;
+        ComPtr<IMFMediaBuffer> buffer;
+    };
+    TrackOutput mixOut, gameOut, micOut;
+
+    auto drainTrackOutput = [](IMFTransform* enc, TrackOutput& out, DWORD bufSz, auto&& pushFn) {
         if (!enc) return;
         while (true) {
-            ComPtr<IMFSample> outSamp;
-            MFCreateSample(outSamp.Put());
-            ComPtr<IMFMediaBuffer> outBuf;
-            MFCreateMemoryBuffer(bufSz, outBuf.Put());
-            outSamp->AddBuffer(outBuf.Get());
+            if (!out.sample) {
+                MFCreateSample(out.sample.Put());
+                MFCreateMemoryBuffer(bufSz, out.buffer.Put());
+                out.sample->AddBuffer(out.buffer.Get());
+            }
+            if (!out.buffer) { out.sample.Reset(); break; } // ayrılamadıysa sonra yeniden dene
+            out.buffer->SetCurrentLength(0);
+            IMFSample* outSamp = out.sample.Get();
 
             MFT_OUTPUT_DATA_BUFFER odb{};
-            odb.pSample = outSamp.Get();
+            odb.pSample = outSamp;
             DWORD status = 0;
             HRESULT ohr = enc->ProcessOutput(0, 1, &odb, &status);
             if (odb.pEvents) odb.pEvents->Release();
@@ -916,18 +930,20 @@ void AudioEngine::ThreadMain(int64_t masterStartQpc, std::wstring micDeviceId) {
                     pkt.keyframe = true;
                     pushFn(std::move(pkt));
                     contig->Unlock();
+                } else if (pOut) {
+                    contig->Unlock(); // tampon yeniden kullanılacak, kilitli kalmasın
                 }
             }
         }
     };
 
     auto drainAllOutputs = [&]() {
-        drainTrackOutput(aenc.Get(), outBufSize, [&](EncodedPacket p) { ring_.PushAudio(std::move(p)); });
+        drainTrackOutput(aenc.Get(), mixOut, outBufSize, [&](EncodedPacket p) { ring_.PushAudio(std::move(p)); });
         if (hasGameTrackEnc) {
-            drainTrackOutput(aencGame.Get(), outBufSizeGame, [&](EncodedPacket p) { ring_.PushAudioGame(std::move(p)); });
+            drainTrackOutput(aencGame.Get(), gameOut, outBufSizeGame, [&](EncodedPacket p) { ring_.PushAudioGame(std::move(p)); });
         }
         if (hasMicTrackEnc) {
-            drainTrackOutput(aencMic.Get(), outBufSizeMic, [&](EncodedPacket p) { ring_.PushAudioMic(std::move(p)); });
+            drainTrackOutput(aencMic.Get(), micOut, outBufSizeMic, [&](EncodedPacket p) { ring_.PushAudioMic(std::move(p)); });
         }
     };
 
@@ -1006,7 +1022,11 @@ void AudioEngine::ThreadMain(int64_t masterStartQpc, std::wstring micDeviceId) {
             lastDefCheckQpc = nowQpc;
             if (wantGame && gameStream.active) {
                 bool wantSpotify = captureSpotify_.load();
-                DWORD spPid = !wantSpotify ? WasapiStream::FindSpotifyRootPid() : 0;
+                // Hariç tutulan Spotify hâlâ çalışıyorsa süreç listesini yeniden tarama
+                const bool excludedAlive = !wantSpotify && gameStream.isProcessLoopback &&
+                    gameStream.excludedProc && WaitForSingleObject(gameStream.excludedProc, 0) == WAIT_TIMEOUT;
+                DWORD spPid = wantSpotify ? 0
+                    : (excludedAlive ? gameStream.excludedPid : WasapiStream::FindSpotifyRootPid());
                 if (!wantSpotify && spPid != 0) {
                     if (!gameStream.isProcessLoopback || gameStream.excludedPid != spPid) {
                         if (gameStream.OpenProcessLoopbackExclude(spPid)) {
@@ -1182,7 +1202,7 @@ void AudioEngine::ThreadMain(int64_t masterStartQpc, std::wstring micDeviceId) {
         }
         totalEmitted += static_cast<int64_t>(stepNeeded);
 
-        auto feedTrack = [&](IMFTransform* enc, DWORD bufSz, const int16_t* pcm, int64_t pts, int64_t dur, auto&& pushFn) -> bool {
+        auto feedTrack = [&](IMFTransform* enc, TrackOutput& out, DWORD bufSz, const int16_t* pcm, int64_t pts, int64_t dur, auto&& pushFn) -> bool {
             ComPtr<IMFMediaBuffer> inBuf;
             if (FAILED(MFCreateMemoryBuffer(1024 * 4, inBuf.Put()))) return false;
             BYTE* pDst = nullptr;
@@ -1198,11 +1218,11 @@ void AudioEngine::ThreadMain(int64_t masterStartQpc, std::wstring micDeviceId) {
             inSamp->SetSampleDuration(dur);
             HRESULT phr = enc->ProcessInput(0, inSamp.Get(), 0);
             if (phr == MF_E_NOTACCEPTING) {
-                drainTrackOutput(enc, bufSz, pushFn);
+                drainTrackOutput(enc, out, bufSz, pushFn);
                 phr = enc->ProcessInput(0, inSamp.Get(), 0);
             }
             if (FAILED(phr)) return false;
-            drainTrackOutput(enc, bufSz, pushFn);
+            drainTrackOutput(enc, out, bufSz, pushFn);
             return true;
         };
 
@@ -1212,17 +1232,17 @@ void AudioEngine::ThreadMain(int64_t masterStartQpc, std::wstring micDeviceId) {
         while (pcmAccum.size() - offset >= chunkFloats) {
             int64_t pts = (aacSamplesFed * 10000000LL) / 48000LL;
             int64_t dur = ((aacSamplesFed + 1024) * 10000000LL) / 48000LL - pts;
-            if (!feedTrack(aenc.Get(), outBufSize, pcmAccum.data() + offset, pts, dur,
+            if (!feedTrack(aenc.Get(), mixOut, outBufSize, pcmAccum.data() + offset, pts, dur,
                            [&](EncodedPacket p) { ring_.PushAudio(std::move(p)); })) {
                 Logger::Log("AudioEngine: AAC ProcessInput failed");
                 break;
             }
             if (hasGameTrackEnc && pcmGameAccum.size() >= offset + chunkFloats) {
-                feedTrack(aencGame.Get(), outBufSizeGame, pcmGameAccum.data() + offset, pts, dur,
+                feedTrack(aencGame.Get(), gameOut, outBufSizeGame, pcmGameAccum.data() + offset, pts, dur,
                           [&](EncodedPacket p) { ring_.PushAudioGame(std::move(p)); });
             }
             if (hasMicTrackEnc && pcmMicAccum.size() >= offset + chunkFloats) {
-                feedTrack(aencMic.Get(), outBufSizeMic, pcmMicAccum.data() + offset, pts, dur,
+                feedTrack(aencMic.Get(), micOut, outBufSizeMic, pcmMicAccum.data() + offset, pts, dur,
                           [&](EncodedPacket p) { ring_.PushAudioMic(std::move(p)); });
             }
             aacSamplesFed += 1024;

@@ -30,7 +30,8 @@ public class VideoTrimmer {
             String pin,
             String baseFileName,
             long startMs,
-            long endMs
+            long endMs,
+            long listedBytes
     ) throws Exception {
         File cacheDir = new File(context.getCacheDir(), "trim_tmp");
         if (!cacheDir.exists()) cacheDir.mkdirs();
@@ -45,17 +46,15 @@ public class VideoTrimmer {
             HttpURLConnection conn = null;
             try {
                 URL url = new URL(streamUrl);
-                conn = (HttpURLConnection) url.openConnection();
+                conn = ApiClient.open(url);
                 conn.setConnectTimeout(8000);
                 conn.setReadTimeout(30000);
                 conn.setRequestProperty("X-Pin", pin);
                 int code = conn.getResponseCode();
-                if (code != 200) throw new IllegalStateException("Sunucu hatası: HTTP " + code);
+                if (code != 200) throw ApiClient.httpError(code);
                 try (InputStream is = conn.getInputStream();
                      OutputStream os = new FileOutputStream(srcTmp)) {
-                    byte[] buf = new byte[64 * 1024];
-                    int r;
-                    while ((r = is.read(buf)) != -1) os.write(buf, 0, r);
+                    ApiClient.copyCapped(is, os, ApiClient.maxClipBytes(listedBytes));
                 }
             } finally {
                 if (conn != null) conn.disconnect();
@@ -70,6 +69,8 @@ public class VideoTrimmer {
                     : baseFileName;
             String outName = stem + "_kesit.mp4";
             saveFileToGallery(context, outTmp, outName);
+        } catch (OutOfMemoryError e) {
+            throw new IllegalStateException("Bellek yetersiz");
         } finally {
             if (srcTmp.exists()) srcTmp.delete();
             if (outTmp.exists()) outTmp.delete();
@@ -114,7 +115,8 @@ public class VideoTrimmer {
             extractor.seekTo(startUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC);
 
             muxer.start();
-            ByteBuffer buffer = ByteBuffer.allocate(maxBufSize);
+            // The sample size comes from the file's own metadata: do not trust it for the allocation
+            ByteBuffer buffer = ByteBuffer.allocate(Math.min(maxBufSize, 16 * 1024 * 1024));
             MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
             long basePtsUs = -1;
 
@@ -190,7 +192,7 @@ public class VideoTrimmer {
         } else {
             File dir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES), "AnlikKlip");
             if (!dir.exists() && !dir.mkdirs()) throw new IllegalStateException("Klasör oluşturulamadı");
-            File dst = new File(dir, displayName);
+            File dst = ApiClient.safeChild(dir, displayName);
             try (InputStream is = new FileInputStream(file);
                  OutputStream os = new FileOutputStream(dst)) {
                 byte[] buf = new byte[64 * 1024];

@@ -14,9 +14,28 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <exception>
+#include <map>
+#include <mutex>
 #include <vector>
 
 namespace {
+
+constexpr double kMaxMediaSeconds = 4.0 * 3600.0; // longest duration taken from a media file
+
+// Visible picture size of a decoder output type. The surface may be padded (1080 -> 1088),
+// so MF_MT_FRAME_SIZE alone would pull padding rows into the picture.
+bool GetVisibleFrameSize(IMFMediaType* mt, UINT32& w, UINT32& h) {
+    if (FAILED(MFGetAttributeSize(mt, MF_MT_FRAME_SIZE, &w, &h))) return false;
+    MFVideoArea area{};
+    if (SUCCEEDED(mt->GetBlob(MF_MT_MINIMUM_DISPLAY_APERTURE, reinterpret_cast<UINT8*>(&area), sizeof(area), nullptr)) &&
+        area.Area.cx > 0 && area.Area.cy > 0 &&
+        static_cast<UINT32>(area.Area.cx) <= w && static_cast<UINT32>(area.Area.cy) <= h) {
+        w = static_cast<UINT32>(area.Area.cx);
+        h = static_cast<UINT32>(area.Area.cy);
+    }
+    return true;
+}
 
 bool EndsWithMp4(const std::wstring& s) {
     return s.size() > 4 && _wcsicmp(s.c_str() + s.size() - 4, L".mp4") == 0;
@@ -585,7 +604,6 @@ bool DecodeAudioToPcm48k(const std::wstring& path, double trimStartSec, double m
                 if (skip < nPairs && curPairs < maxPairs) {
                     const size_t take = std::min(nPairs - skip, maxPairs - curPairs);
                     const int16_t* s = reinterpret_cast<const int16_t*>(p) + skip * 2;
-                    outPcm.reserve(outPcm.size() + take * 2);
                     for (size_t k = 0; k < take * 2; ++k) {
                         outPcm.push_back(FloatToPcm16((static_cast<float>(s[k]) / 32767.0f) * gain));
                     }
@@ -964,7 +982,16 @@ bool CopyNv12SampleToTightVector(IMFSample* smp, uint32_t w, uint32_t h, std::ve
     out.resize(totalBytes);
 
     ComPtr<IMFMediaBuffer> mb;
+    // A frame shorter than w*h*1.5 cannot hold the declared picture: never read it.
+    DWORD haveLen = 0;
     if (SUCCEEDED(smp->GetBufferByIndex(0, mb.Put())) && mb) {
+        ComPtr<IMF2DBuffer> sizeCheck;
+        if (SUCCEEDED(mb->QueryInterface(__uuidof(IMF2DBuffer), sizeCheck.PutVoid())) && sizeCheck) {
+            if (FAILED(sizeCheck->GetContiguousLength(&haveLen)) || haveLen < totalBytes) {
+                out.clear();
+                return false;
+            }
+        }
         ComPtr<IMF2DBuffer> b2d;
         if (SUCCEEDED(mb->QueryInterface(__uuidof(IMF2DBuffer), b2d.PutVoid())) && b2d) {
             BYTE* pb = nullptr;
@@ -1388,6 +1415,20 @@ struct OverlayVideoCompositor {
                     sl.ended = true;
                     break;
                 }
+                if (fl & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) {
+                    // The cached size would over-read a smaller surface: take the new one.
+                    ComPtr<IMFMediaType> nt;
+                    UINT32 cw = 0, ch = 0;
+                    sl.hasFrame = false;
+                    sl.curNv12.clear();
+                    if (FAILED(sl.sr->GetCurrentMediaType(sl.vIn, nt.Put())) || !nt ||
+                        !GetVisibleFrameSize(nt.Get(), cw, ch) || cw < 2 || ch < 2) {
+                        sl.ended = true;
+                        break;
+                    }
+                    sl.inW = cw;
+                    sl.inH = ch;
+                }
                 if (!smp) continue;
                 if (ts >= sl.end100) {
                     sl.ended = true;
@@ -1795,6 +1836,16 @@ bool RunEditMp4ClipAttempt(const EditEncodeParams& ep, std::atomic<bool>* cancel
                 }
             };
 
+            if ((flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) && streamIdx == vIn) {
+                ComPtr<IMFMediaType> nt;
+                UINT32 cw = 0, ch = 0;
+                if (SUCCEEDED(sr->GetCurrentMediaType(vIn, nt.Put())) && nt &&
+                    GetVisibleFrameSize(nt.Get(), cw, ch) && cw >= 2 && ch >= 2) {
+                    segInW = cw;
+                    segInH = ch;
+                }
+            }
+
             if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
                 markStreamDone(streamIdx);
                 continue;
@@ -1968,7 +2019,10 @@ bool RunEditMp4ClipAttempt(const EditEncodeParams& ep, std::atomic<bool>* cancel
                 fxRawCopy.clear();
                 if (needDupBackup) {
                     ComPtr<IMFMediaBuffer> rb;
-                    if (SUCCEEDED(outSmp->ConvertToContiguousBuffer(rb.Put())) && rb) {
+                    // Ham kopya yalnızca aşağıdaki döngü kare çoğaltacaksa gerekli (koşul döngününkiyle aynı).
+                    const LONGLONG nextTs = ((outFrameIdx + 1) * 10000000LL * outFpsD) / outFpsN;
+                    const bool willDup = nextTs < outVBase100 + outSpan100 && nextTs + (outFrameDur100 / 2) <= mappedTs;
+                    if (willDup && SUCCEEDED(outSmp->ConvertToContiguousBuffer(rb.Put())) && rb) {
                         BYTE* rp = nullptr; DWORD rl = 0;
                         if (SUCCEEDED(rb->Lock(&rp, nullptr, &rl)) && rl > 0) {
                             fxRawCopy.assign(rp, rp + rl);
@@ -2355,7 +2409,8 @@ bool FixMp4AudioTrackFlags(const std::wstring& mp4Path, int enabledAudioIndex) {
         } else if (sz == 0) {
             sz = static_cast<uint64_t>(fileSize.QuadPart - pos);
         }
-        if (sz < 8 || pos + static_cast<int64_t>(sz) > fileSize.QuadPart) break;
+        // Compare unsigned against the remainder: a huge 64-bit size must not move the cursor backwards.
+        if (sz < 8 || sz > static_cast<uint64_t>(fileSize.QuadPart - pos)) break;
         if (memcmp(hdr + 4, "moov", 4) == 0 && sz <= 16ULL * 1024ULL * 1024ULL) {
             moovOffset = pos;
             moovSize = static_cast<uint32_t>(sz);
@@ -2407,7 +2462,7 @@ bool FixMp4AudioTrackFlags(const std::wstring& mp4Path, int enabledAudioIndex) {
                 }
                 tp += tsz;
             }
-            if (isSound && tkhdPos > 0) {
+            if (isSound && tkhdPos > 0 && tkhdPos + 12 <= tkhdEnd) {
                 uint8_t ver = moov[tkhdPos + 8];
                 size_t altOff = (ver == 0) ? (tkhdPos + 40) : (tkhdPos + 52);
                 if (altOff + 2 <= tkhdEnd) {
@@ -2466,6 +2521,8 @@ bool ProbeClipAudioTracks(const std::wstring& path, bool& outHasSeparateGameMic,
             else if (pv.vt == VT_I8) *outDurationSec = static_cast<double>(pv.hVal.QuadPart) / 1e7;
         }
         PropVariantClear(&pv);
+        // File metadata is untrusted and drives allocations and encode length.
+        *outDurationSec = std::min(*outDurationSec, kMaxMediaSeconds);
     }
     return true;
 }
@@ -2481,10 +2538,11 @@ bool ProbeAudioFileDuration(const std::wstring& path, double& outDurSec) {
         else if (pv.vt == VT_I8) outDurSec = static_cast<double>(pv.hVal.QuadPart) / 1e7;
     }
     PropVariantClear(&pv);
+    outDurSec = std::min(outDurSec, kMaxMediaSeconds);
     return outDurSec > 0.05;
 }
 
-bool DetectClipAudioLayout(const std::wstring& path, ClipAudioTrackLayout& outLayout) {
+static bool DetectClipAudioLayoutUncached(const std::wstring& path, ClipAudioTrackLayout& outLayout) {
     outLayout = {};
     if (path.empty()) return false;
 
@@ -2698,6 +2756,38 @@ bool DetectClipAudioLayout(const std::wstring& path, ClipAudioTrackLayout& outLa
     return true;
 }
 
+// Sonuç dosya başına bir kez hesaplanır (yol + boyut + son yazma zamanı); UI ve işçi thread'leri paylaşır.
+bool DetectClipAudioLayout(const std::wstring& path, ClipAudioTrackLayout& outLayout) {
+    struct Entry {
+        ULONGLONG size = 0;
+        ULONGLONG mtime = 0;
+        ClipAudioTrackLayout layout;
+    };
+    static std::mutex cacheMu;
+    static std::map<std::wstring, Entry> cache;
+
+    WIN32_FILE_ATTRIBUTE_DATA fa{};
+    if (path.empty() || !GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fa)) {
+        return DetectClipAudioLayoutUncached(path, outLayout);
+    }
+    const ULONGLONG size = (static_cast<ULONGLONG>(fa.nFileSizeHigh) << 32) | fa.nFileSizeLow;
+    const ULONGLONG mtime = (static_cast<ULONGLONG>(fa.ftLastWriteTime.dwHighDateTime) << 32) | fa.ftLastWriteTime.dwLowDateTime;
+    {
+        std::lock_guard<std::mutex> lock(cacheMu);
+        const auto it = cache.find(path);
+        if (it != cache.end() && it->second.size == size && it->second.mtime == mtime) {
+            outLayout = it->second.layout;
+            return true;
+        }
+    }
+    // Kilit dışında çözülür; yalnızca başarılı sonuç saklanır.
+    if (!DetectClipAudioLayoutUncached(path, outLayout)) return false;
+    std::lock_guard<std::mutex> lock(cacheMu);
+    if (cache.size() >= 256) cache.clear();
+    cache[path] = Entry{ size, mtime, outLayout };
+    return true;
+}
+
 bool ExtractAudioWaveform(const std::wstring& path, int trackChoice, int numBuckets, std::vector<float>& outPeaks,
                           const std::atomic<bool>* stopFlag) {
     outPeaks.clear();
@@ -2789,11 +2879,11 @@ bool ExtractAudioWaveform(const std::wstring& path, int trackChoice, int numBuck
     return true;
 }
 
-bool EditMp4Clip(const ClipEditSpec& spec, std::string& outError,
-                 std::atomic<bool>* cancelFlag) {
+static bool EditMp4ClipImpl(const ClipEditSpec& spec, std::string& outError,
+                            std::atomic<bool>* cancelFlag) {
     const bool isMontage = !spec.montageSegments.empty();
-    double startSec = std::max(0.0, spec.startSec);
-    double endSec = spec.endSec;
+    double startSec = std::min(kMaxMediaSeconds, std::max(0.0, spec.startSec));
+    double endSec = std::min(kMaxMediaSeconds, spec.endSec);
     if (!isMontage && endSec <= startSec + 0.2) {
         outError = "Kırpma aralığı en az 0.2 saniye olmalı.";
         return false;
@@ -2812,8 +2902,8 @@ bool EditMp4Clip(const ClipEditSpec& spec, std::string& outError,
     if (isMontage) {
         for (const auto& ms : spec.montageSegments) {
             if (ms.path.empty()) continue;
-            double s0 = std::max(0.0, ms.startSec);
-            double s1 = ms.endSec;
+            double s0 = std::min(kMaxMediaSeconds, std::max(0.0, ms.startSec));
+            double s1 = std::min(kMaxMediaSeconds, ms.endSec);
             if (s1 <= s0 + 0.2) {
                 bool dummyMulti = false;
                 double probedDur = 0.0;
@@ -3144,6 +3234,19 @@ bool EditMp4Clip(const ClipEditSpec& spec, std::string& outError,
     }
     Logger::Log("EditMp4Clip failed: %s", outError.c_str());
     return false;
+}
+
+bool EditMp4Clip(const ClipEditSpec& spec, std::string& outError,
+                 std::atomic<bool>* cancelFlag) {
+    // Runs on a worker thread: an escaping exception would terminate the whole recorder.
+    try {
+        return EditMp4ClipImpl(spec, outError, cancelFlag);
+    } catch (const std::exception& e) {
+        Logger::Log("EditMp4Clip: exception: %s", e.what());
+        outError = "Klip işlenemedi (dosya bozuk veya bellek yetersiz).";
+        DeleteFileW((spec.dstPath + L".tmp.mp4").c_str());
+        return false;
+    }
 }
 
 bool TrimMp4Clip(const std::wstring& srcPath, const std::wstring& dstPath,

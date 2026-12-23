@@ -1,4 +1,5 @@
 #include "tray_ui.h"
+#include "shell_launch.h"
 #include "clip_library.h"
 #include "com_ptr.h"
 #include "sound_fx.h"
@@ -36,6 +37,9 @@ struct CornerToastData {
     int w = 332;
     int h = 66;
     ULONGLONG startMs = 0;
+    bool held = false;
+    HBITMAP card = nullptr; // static content, drawn once
+    HBITMAP back = nullptr;
 };
 
 void ToastAddRoundRect(Gdiplus::GraphicsPath& p, float x, float y, float w, float h, float r) {
@@ -81,9 +85,14 @@ LRESULT CALLBACK CornerToastProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                 SetWindowPos(hwnd, nullptr, curX, data->targetY, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
                 SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
             } else if (static_cast<float>(elapsed) < inMs + holdMs) {
-                SetWindowPos(hwnd, nullptr, data->targetX, data->targetY, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-                SetLayeredWindowAttributes(hwnd, 0, 244, LWA_ALPHA);
-                InvalidateRect(hwnd, nullptr, FALSE);
+                if (!data->held) {
+                    data->held = true;
+                    SetWindowPos(hwnd, nullptr, data->targetX, data->targetY, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                    SetLayeredWindowAttributes(hwnd, 0, 244, LWA_ALPHA);
+                }
+                // Only the progress bar moves
+                RECT bar{ 0, data->h - 6, data->w, data->h };
+                InvalidateRect(hwnd, &bar, FALSE);
             } else {
                 float t = (static_cast<float>(elapsed) - (inMs + holdMs)) / outMs;
                 float ease = 1.0f - std::pow(t, 2.0f);
@@ -99,12 +108,23 @@ LRESULT CALLBACK CornerToastProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             int w = std::max<int>(1, rc.right);
             int h = std::max<int>(1, rc.bottom);
 
-            HDC memDC = CreateCompatibleDC(hdc);
-            HBITMAP memBmp = CreateCompatibleBitmap(hdc, w, h);
-            HGDIOBJ oldBmp = SelectObject(memDC, memBmp);
+            if (!data) {
+                EndPaint(hwnd, &ps);
+                return 0;
+            }
 
-            {
-                Gdiplus::Graphics g(memDC);
+            HDC memDC = CreateCompatibleDC(hdc);
+            HDC cardDC = CreateCompatibleDC(hdc);
+            const bool buildCard = !data->card;
+            if (buildCard) {
+                data->card = CreateCompatibleBitmap(hdc, w, h);
+                data->back = CreateCompatibleBitmap(hdc, w, h);
+            }
+            HGDIOBJ oldCard = SelectObject(cardDC, data->card);
+            HGDIOBJ oldBmp = SelectObject(memDC, data->back);
+
+            if (buildCard) {
+                Gdiplus::Graphics g(cardDC);
                 g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
                 g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
 
@@ -143,7 +163,7 @@ LRESULT CALLBACK CornerToastProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                 };
                 g.DrawLines(&chkPen, pts, 3);
 
-                if (data) {
+                {
                     Gdiplus::FontFamily ff(L"Segoe UI");
                     Gdiplus::Font fTitle(&ff, 10.2f, Gdiplus::FontStyleBold, Gdiplus::UnitPoint);
                     Gdiplus::Font fSub(&ff, 8.6f, Gdiplus::FontStyleRegular, Gdiplus::UnitPoint);
@@ -159,29 +179,41 @@ LRESULT CALLBACK CornerToastProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                         Gdiplus::RectF(58.0f, 12.0f, static_cast<float>(w - 70), 22.0f), &sf, &brTitle);
                     g.DrawString(data->sub.c_str(), -1, &fSub,
                         Gdiplus::RectF(58.0f, 34.0f, static_cast<float>(w - 70), 20.0f), &sf, &brSub);
-
-                    // Bottom progress bar showing remaining display time
-                    ULONGLONG elapsed = GetTickCount64() - data->startMs;
-                    float frac = 1.0f - std::max(0.0f, std::min(1.0f,
-                        (static_cast<float>(elapsed) - 180.0f) / 2300.0f));
-                    Gdiplus::SolidBrush trackBr(Gdiplus::Color(255, 26, 35, 52));
-                    g.FillRectangle(&trackBr, 12.0f, static_cast<float>(h - 4), static_cast<float>(w - 24), 2.5f);
-                    if (frac > 0.01f) {
-                        Gdiplus::SolidBrush progBr(Gdiplus::Color(255, 52, 211, 153));
-                        g.FillRectangle(&progBr, 12.0f, static_cast<float>(h - 4),
-                            static_cast<float>(w - 24) * frac, 2.5f);
-                    }
                 }
             }
 
-            BitBlt(hdc, 0, 0, w, h, memDC, 0, 0, SRCCOPY);
+            const RECT& d = ps.rcPaint;
+            BitBlt(memDC, d.left, d.top, d.right - d.left, d.bottom - d.top, cardDC, d.left, d.top, SRCCOPY);
+            {
+                Gdiplus::Graphics g(memDC);
+                g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+
+                // Bottom progress bar showing remaining display time
+                ULONGLONG elapsed = GetTickCount64() - data->startMs;
+                float frac = 1.0f - std::max(0.0f, std::min(1.0f,
+                    (static_cast<float>(elapsed) - 180.0f) / 2300.0f));
+                Gdiplus::SolidBrush trackBr(Gdiplus::Color(255, 26, 35, 52));
+                g.FillRectangle(&trackBr, 12.0f, static_cast<float>(h - 4), static_cast<float>(w - 24), 2.5f);
+                if (frac > 0.01f) {
+                    Gdiplus::SolidBrush progBr(Gdiplus::Color(255, 52, 211, 153));
+                    g.FillRectangle(&progBr, 12.0f, static_cast<float>(h - 4),
+                        static_cast<float>(w - 24) * frac, 2.5f);
+                }
+            }
+
+            BitBlt(hdc, d.left, d.top, d.right - d.left, d.bottom - d.top, memDC, d.left, d.top, SRCCOPY);
             SelectObject(memDC, oldBmp);
-            DeleteObject(memBmp);
+            SelectObject(cardDC, oldCard);
+            DeleteDC(cardDC);
             DeleteDC(memDC);
             EndPaint(hwnd, &ps);
             return 0;
         }
         case WM_NCDESTROY:
+            if (data) {
+                if (data->card) DeleteObject(data->card);
+                if (data->back) DeleteObject(data->back);
+            }
             delete data;
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             return 0;
@@ -405,7 +437,7 @@ void TrayUI::ShowSettingsWindow(int tabIndex) {
 void TrayUI::CloseMainWindowToTray() {
     if (!mainWin_) return;
     mainWin_.reset();
-    ClearClipMetadataCache();
+    // The clip metadata cache is kept (small, checked by size+mtime) so reopening does not re-probe every MP4
 
     // Flush released UI, GDI+, thumbnail, and metadata pages immediately from working set
     HeapCompact(GetProcessHeap(), 0);
@@ -434,8 +466,6 @@ void TrayUI::ApplyConfigFromUi(const AppConfig& newCfg) {
 
 void TrayUI::UpdateTrayIcon() {
     if (!trayHwnd_) return;
-    AppRuntimeStats st = app_.GetStats();
-
     NOTIFYICONDATAW nid{};
     nid.cbSize = sizeof(nid);
     nid.hWnd = trayHwnd_;
@@ -446,14 +476,18 @@ void TrayUI::UpdateTrayIcon() {
 
     std::wstring hk = FormatHotkey(app_.Config().hotkeyMods, app_.Config().hotkeyVk);
     swprintf(nid.szTip, 128, L"Anlık Klip — %ls (%ls)",
-        st.running ? L"Kayıt Aktif" : L"Duraklatıldı", hk.c_str());
+        app_.IsRunning() ? L"Kayıt Aktif" : L"Duraklatıldı", hk.c_str());
 
     if (!trayAdded_) {
-        Shell_NotifyIconW(NIM_ADD, &nid);
+        const BOOL ok = Shell_NotifyIconW(NIM_ADD, &nid);
         trayAdded_ = true;
+        trayTip_ = ok ? nid.szTip : L"";
     } else {
-        Shell_NotifyIconW(NIM_MODIFY, &nid);
+        // Skip the call to Explorer when nothing changed
+        if (trayTip_ == nid.szTip && trayIconShown_ == nid.hIcon) return;
+        trayTip_ = Shell_NotifyIconW(NIM_MODIFY, &nid) ? nid.szTip : L"";
     }
+    trayIconShown_ = nid.hIcon;
 }
 
 void TrayUI::ShowBalloon(const wchar_t* title, const wchar_t* text, DWORD flags) {
@@ -485,7 +519,10 @@ void TrayUI::TriggerSaveClip(int secondsOverride) {
 
 void TrayUI::OpenFolder(const std::wstring& path) {
     EnsureDirectoryExists(path);
-    ShellExecuteW(nullptr, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    // The path comes from settings.ini: only ever open a directory, never run a file.
+    const DWORD attrs = GetFileAttributesW(path.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY)) return;
+    LaunchForUser(path);
 }
 
 void TrayUI::ShowTrayMenu() {

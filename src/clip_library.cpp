@@ -199,6 +199,23 @@ static bool SaveClipLinks(const std::wstring& linksPath, const std::unordered_ma
     return true;
 }
 
+bool IsSafeShareUrl(const std::wstring& url) {
+    const std::wstring scheme = L"https://";
+    if (url.size() > 512 || url.compare(0, scheme.size(), scheme) != 0) return false;
+    for (wchar_t ch : url) {
+        if (ch <= 0x20 || ch >= 0x7F || wcschr(L"\"'<>\\^`{|}", ch)) return false;
+    }
+    const size_t end = url.find_first_of(L"/?#", scheme.size());
+    const std::wstring host = url.substr(scheme.size(), end == std::wstring::npos ? std::wstring::npos : end - scheme.size());
+    if (host.find_first_of(L"@:%") != std::wstring::npos) return false;
+    for (const wchar_t* domain : {L"catbox.moe", L"gofile.io"}) {
+        const std::wstring d = domain;
+        if (host == d) return true;
+        if (host.size() > d.size() && host.compare(host.size() - d.size() - 1, std::wstring::npos, L"." + d) == 0) return true;
+    }
+    return false;
+}
+
 std::unordered_map<std::wstring, std::wstring> LoadClipLinks(const std::wstring& linksPath) {
     std::unordered_map<std::wstring, std::wstring> out;
     if (linksPath.empty()) return out;
@@ -230,7 +247,7 @@ std::unordered_map<std::wstring, std::wstring> LoadClipLinks(const std::wstring&
                     };
                     std::wstring wk = ToLowerCopy(ExtractFileNameOnly(toW(kUtf8)));
                     std::wstring wv = toW(vUtf8);
-                    if (!wk.empty() && !wv.empty()) out[wk] = wv;
+                    if (!wk.empty() && IsSafeShareUrl(wv)) out[wk] = wv;
                 }
             }
             pos = (nl == std::string::npos) ? raw.size() : nl + 1;
@@ -326,6 +343,26 @@ std::vector<ClipItem> ScanClipsFolder(const std::wstring& dir, const std::wstrin
     return items;
 }
 
+size_t CountClips(const std::wstring& dir) {
+    if (dir.empty()) return 0;
+    std::wstring pattern = dir;
+    if (pattern.back() != L'\\' && pattern.back() != L'/') pattern += L'\\';
+    pattern += L"*.mp4";
+
+    WIN32_FIND_DATAW fd{};
+    HANDLE hFind = FindFirstFileW(pattern.c_str(), &fd);
+    if (hFind == INVALID_HANDLE_VALUE) return 0;
+
+    size_t count = 0;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        if (EndsWithNoCase(fd.cFileName, L".tmp.mp4")) continue;
+        ++count;
+    } while (FindNextFileW(hFind, &fd));
+    FindClose(hFind);
+    return count;
+}
+
 HBITMAP DecodeClipThumbnail(const std::wstring& filePath, int targetW, int targetH,
                             double* outDurationSec, uint32_t* outW, uint32_t* outH) {
     if (filePath.empty() || targetW <= 0 || targetH <= 0) return nullptr;
@@ -361,10 +398,25 @@ HBITMAP DecodeClipThumbnail(const std::wstring& filePath, int targetW, int targe
     ComPtr<IMFMediaType> curType;
     UINT32 srcW = 0, srcH = 0;
     INT32 stride = 0;
-    if (SUCCEEDED(sr->GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, curType.Put())) && curType) {
-        MFGetAttributeSize(curType.Get(), MF_MT_FRAME_SIZE, &srcW, &srcH);
-        stride = static_cast<INT32>(MFGetAttributeUINT32(curType.Get(), MF_MT_DEFAULT_STRIDE, srcW * 4));
-    }
+    // srcW/srcH is the visible picture; frameW/frameH the decoded surface, which may be padded (1080 -> 1088).
+    UINT32 frameW = 0, frameH = 0;
+    auto readFrameFormat = [&]() {
+        srcW = srcH = frameW = frameH = 0;
+        if (SUCCEEDED(sr->GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, curType.Put())) && curType) {
+            MFGetAttributeSize(curType.Get(), MF_MT_FRAME_SIZE, &frameW, &frameH);
+            stride = static_cast<INT32>(MFGetAttributeUINT32(curType.Get(), MF_MT_DEFAULT_STRIDE, frameW * 4));
+            srcW = frameW;
+            srcH = frameH;
+            MFVideoArea area{};
+            if (SUCCEEDED(curType->GetBlob(MF_MT_MINIMUM_DISPLAY_APERTURE, reinterpret_cast<UINT8*>(&area), sizeof(area), nullptr)) &&
+                area.Area.cx > 0 && area.Area.cy > 0 &&
+                static_cast<UINT32>(area.Area.cx) <= frameW && static_cast<UINT32>(area.Area.cy) <= frameH) {
+                srcW = static_cast<UINT32>(area.Area.cx);
+                srcH = static_cast<UINT32>(area.Area.cy);
+            }
+        }
+    };
+    readFrameFormat();
     if (srcW == 0 || srcH == 0) return nullptr;
     if (outW) *outW = srcW;
     if (outH) *outH = srcH;
@@ -387,12 +439,15 @@ HBITMAP DecodeClipThumbnail(const std::wstring& filePath, int targetW, int targe
         ComPtr<IMFSample> s;
         HRESULT hr = sr->ReadSample(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &streamIdx, &flags, &ts, s.Put());
         if (FAILED(hr) || (flags & MF_SOURCE_READERF_ENDOFSTREAM)) break;
+        if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) readFrameFormat();
         if (s) {
             sample = s;
             break;
         }
     }
-    if (!sample) return nullptr;
+    if (!sample || srcW == 0 || srcH == 0 || frameW > 16384 || frameH > 16384) return nullptr;
+    if (outW) *outW = srcW;
+    if (outH) *outH = srcH;
 
     ComPtr<IMFMediaBuffer> buf;
     if (FAILED(sample->ConvertToContiguousBuffer(buf.Put())) || !buf) return nullptr;
@@ -400,6 +455,11 @@ HBITMAP DecodeClipThumbnail(const std::wstring& filePath, int targetW, int targe
     BYTE* srcBytes = nullptr;
     DWORD srcLen = 0;
     if (FAILED(buf->Lock(&srcBytes, nullptr, &srcLen)) || !srcBytes) return nullptr;
+    // StretchDIBits reads srcW*srcH*4 bytes: a crafted clip may deliver a smaller frame.
+    if (static_cast<uint64_t>(frameW) * frameH * 4 > srcLen) {
+        buf->Unlock();
+        return nullptr;
+    }
 
     // Draw scaled into top-down 32bpp DIBSection
     BITMAPINFO dstBi{};
@@ -433,7 +493,7 @@ HBITMAP DecodeClipThumbnail(const std::wstring& filePath, int targetW, int targe
 
         BITMAPINFO srcBi{};
         srcBi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-        srcBi.bmiHeader.biWidth = static_cast<LONG>(srcW);
+        srcBi.bmiHeader.biWidth = static_cast<LONG>(frameW); // row length includes padding columns
         srcBi.bmiHeader.biHeight = (stride >= 0) ? -static_cast<LONG>(srcH) : static_cast<LONG>(srcH);
         srcBi.bmiHeader.biPlanes = 1;
         srcBi.bmiHeader.biBitCount = 32;
@@ -443,7 +503,9 @@ HBITMAP DecodeClipThumbnail(const std::wstring& filePath, int targetW, int targe
         SetBrushOrgEx(memDc, 0, 0, nullptr);
         StretchDIBits(memDc, dx, dy, dw, dh,
             0, 0, static_cast<int>(srcW), static_cast<int>(srcH),
-            srcBytes, &srcBi, DIB_RGB_COLORS, SRCCOPY);
+            // Bottom-up data stores the padding rows first.
+            (stride >= 0) ? srcBytes : srcBytes + static_cast<size_t>(frameH - srcH) * frameW * 4,
+            &srcBi, DIB_RGB_COLORS, SRCCOPY);
 
         SelectObject(memDc, oldObj);
         DeleteDC(memDc);

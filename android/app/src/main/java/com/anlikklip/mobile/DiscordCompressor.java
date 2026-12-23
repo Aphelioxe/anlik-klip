@@ -43,32 +43,50 @@ public class DiscordCompressor {
             String streamUrl,
             String pin,
             String fileName,
+            long listedBytes,
             ProgressListener listener
     ) throws Exception {
         File cacheDir = new File(context.getCacheDir(), "share_tmp");
         if (!cacheDir.exists()) cacheDir.mkdirs();
 
         File srcTmp = new File(cacheDir, "dl_src.mp4");
-        File outFile = new File(cacheDir, "discord_" + (fileName.endsWith(".mp4") ? fileName : (fileName + ".mp4")));
+        if (!ApiClient.isSafeClipName(fileName)) throw new IllegalStateException("Geçersiz dosya adı");
+        File outFile = ApiClient.safeChild(cacheDir, "discord_" + fileName);
         if (srcTmp.exists()) srcTmp.delete();
         if (outFile.exists()) outFile.delete();
+        // Old shared outputs; recent ones are kept so a share in progress is not broken.
+        File[] old = cacheDir.listFiles();
+        long cutoff = System.currentTimeMillis() - 24L * 60 * 60 * 1000;
+        if (old != null) {
+            for (File f : old) {
+                if (f.getName().startsWith("discord_") && f.lastModified() < cutoff) f.delete();
+            }
+        }
 
+        boolean done = false;
         try {
             if (listener != null) listener.onProgress("İndiriliyor...");
             HttpURLConnection conn = null;
             try {
                 URL url = new URL(streamUrl);
-                conn = (HttpURLConnection) url.openConnection();
+                conn = ApiClient.open(url);
                 conn.setConnectTimeout(8000);
                 conn.setReadTimeout(30000);
                 conn.setRequestProperty("X-Pin", pin);
                 int code = conn.getResponseCode();
-                if (code != 200) throw new IllegalStateException("Sunucu hatası: HTTP " + code);
+                if (code != 200) throw ApiClient.httpError(code);
                 try (InputStream is = conn.getInputStream();
                      OutputStream os = new FileOutputStream(srcTmp)) {
                     byte[] buf = new byte[64 * 1024];
+                    long max = ApiClient.maxClipBytes(listedBytes);
+                    long copied = 0;
                     int r;
-                    while ((r = is.read(buf)) != -1) os.write(buf, 0, r);
+                    while ((r = is.read(buf)) != -1) {
+                        throwIfCancelled();
+                        copied += r;
+                        if (copied > max) throw new java.io.IOException("Sunucu yanıtı çok büyük");
+                        os.write(buf, 0, r);
+                    }
                 }
             } finally {
                 if (conn != null) conn.disconnect();
@@ -78,15 +96,24 @@ public class DiscordCompressor {
                 if (!srcTmp.renameTo(outFile)) {
                     copyFile(srcTmp, outFile);
                 }
+                done = true;
                 return outFile;
             }
 
             if (listener != null) listener.onProgress("10 MB'a sıkıştırılıyor...");
             transcodeToTargetSize(srcTmp.getAbsolutePath(), outFile.getAbsolutePath(), 9_400_000L);
+            done = true;
             return outFile;
+        } catch (OutOfMemoryError e) {
+            throw new IllegalStateException("Bellek yetersiz");
         } finally {
             if (srcTmp.exists()) srcTmp.delete();
+            if (!done && outFile.exists()) outFile.delete();
         }
+    }
+
+    private static void throwIfCancelled() throws InterruptedException {
+        if (Thread.currentThread().isInterrupted()) throw new InterruptedException("İptal edildi");
     }
 
     private static void copyFile(File src, File dst) throws Exception {
@@ -165,9 +192,12 @@ public class DiscordCompressor {
             boolean encDone = false;
 
             while (!encDone) {
-                if (!inDone) {
-                    int inIdx = decoder.dequeueInputBuffer(10_000);
-                    if (inIdx >= 0) {
+                throwIfCancelled();
+                // Fill every free input buffer without waiting; the output dequeue below paces the loop.
+                while (!inDone) {
+                    int inIdx = decoder.dequeueInputBuffer(0);
+                    if (inIdx < 0) break;
+                    {
                         ByteBuffer ib = decoder.getInputBuffer(inIdx);
                         int sz = extractor.readSampleData(ib, 0);
                         if (sz < 0) {
@@ -197,7 +227,7 @@ public class DiscordCompressor {
                 }
 
                 while (true) {
-                    int eOut = encoder.dequeueOutputBuffer(encInfo, 5_000);
+                    int eOut = encoder.dequeueOutputBuffer(encInfo, decDone ? 10_000 : 0);
                     if (eOut == MediaCodec.INFO_TRY_AGAIN_LATER) break;
                     if (eOut == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                         if (!muxerStarted) {
@@ -336,7 +366,13 @@ public class DiscordCompressor {
         void awaitNewImage() {
             synchronized (frameSync) {
                 while (!frameAvailable) {
-                    try { frameSync.wait(1000); } catch (InterruptedException ignored) {}
+                    try {
+                        frameSync.wait(1000);
+                    } catch (InterruptedException ignored) {
+                        // Keep the flag so the transcode loop can stop.
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
                     if (!frameAvailable) break;
                 }
                 frameAvailable = false;

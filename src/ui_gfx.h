@@ -20,6 +20,7 @@ inline constexpr UINT_PTR TIMER_PLAYER_ID        = 2;
 inline constexpr UINT_PTR TIMER_MIC_METER_ID     = 3;
 inline constexpr UINT_PTR TIMER_UI_ANIM_ID       = 4;
 inline constexpr UINT_PTR TIMER_GAME_TIME_ID     = 5;
+inline constexpr UINT_PTR TIMER_CFG_APPLY_ID     = 6;
 
 inline constexpr UINT WM_MW_THUMB_READY          = WM_APP + 20;
 inline constexpr UINT WM_MW_PLAYER_EVENT         = WM_APP + 21;

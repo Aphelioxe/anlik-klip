@@ -1,4 +1,6 @@
 #include "discord_rpc.h"
+
+#include <algorithm>
 #include "game_tracker.h"
 #include "com_ptr.h" // Logger
 
@@ -154,7 +156,15 @@ bool DiscordRpc::ReadFrame(uint32_t& outOpcode, std::string& outJson, DWORD time
         outJson.resize(len);
         DWORD totalRead = 0;
         while (totalRead < len) {
-            if (!ReadFile(pipe_, &outJson[totalRead], len - totalRead, &rd, nullptr) || rd == 0) {
+            // Never block in ReadFile: a stalled server would hang Stop() and app exit.
+            DWORD ready = 0;
+            if (stop_.load() || !PeekNamedPipe(pipe_, nullptr, 0, nullptr, &ready, nullptr)) return false;
+            if (ready == 0) {
+                if (GetTickCount64() - startMs >= timeoutMs) return false;
+                Sleep(15);
+                continue;
+            }
+            if (!ReadFile(pipe_, &outJson[totalRead], std::min<DWORD>(ready, len - totalRead), &rd, nullptr) || rd == 0) {
                 return false;
             }
             totalRead += rd;
@@ -190,8 +200,15 @@ bool DiscordRpc::TryConnect() {
         if (stop_.load()) return false;
         wchar_t pipeName[64] = {};
         swprintf(pipeName, 64, L"\\\\.\\pipe\\discord-ipc-%d", i);
-        HANDLE h = CreateFileW(pipeName, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        HANDLE h = CreateFileW(pipeName, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+            // A pipe squatter may only identify this process, not impersonate it.
+            SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
         if (h == INVALID_HANDLE_VALUE) continue;
+
+        // Non-blocking handle: a server that never reads must not hang WriteFile (and so Stop()).
+        // A write that does not fit returns short and WriteFrame reports failure.
+        DWORD pipeMode = PIPE_READMODE_BYTE | PIPE_NOWAIT;
+        SetNamedPipeHandleState(h, &pipeMode, nullptr, nullptr);
 
         pipe_ = h;
         std::string hs = "{\"v\":1,\"client_id\":\"" + JsonEscape(clientId_) + "\"}";

@@ -7,6 +7,7 @@
 #include "main_window.h"
 #include "recorder_app.h"
 #include <memory>
+#include <string>
 
 constexpr UINT WM_APP_TRAY         = WM_APP + 1;
 constexpr UINT WM_APP_CLIP_SAVED   = WM_APP + 2;
@@ -49,6 +50,8 @@ private:
     HICON iconTray_ = nullptr;
     HICON iconWindowBig_ = nullptr;
     bool trayAdded_ = false;
+    std::wstring trayTip_;          // last values sent to Explorer
+    HICON trayIconShown_ = nullptr;
     bool shownHideBalloon_ = false;
     UINT wmTaskbarCreated_ = 0;
 };

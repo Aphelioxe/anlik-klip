@@ -13,6 +13,7 @@ import android.widget.ProgressBar;
 import android.widget.TextView;
 
 import androidx.annotation.NonNull;
+import androidx.recyclerview.widget.DiffUtil;
 import androidx.core.content.ContextCompat;
 import androidx.recyclerview.widget.RecyclerView;
 
@@ -21,6 +22,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 public class ClipAdapter extends RecyclerView.Adapter<ClipAdapter.Holder> {
     public interface Listener {
@@ -31,30 +33,83 @@ public class ClipAdapter extends RecyclerView.Adapter<ClipAdapter.Holder> {
 
     private final List<ClipItem> items = new ArrayList<>();
     private final Set<String> selectedFiles = new HashSet<>();
-    private final ExecutorService executor;
+    private static final Object PAYLOAD_PROGRESS = new Object();
+
+    // Thumbnails only: a fling must not delay list/info requests.
+    private final ExecutorService executor = Executors.newFixedThreadPool(2);
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final Listener listener;
 
+    private RecyclerView recycler;
+    private List<String> shown = new ArrayList<>();
     private boolean selectionMode = false;
     private String host = "";
     private int port = 47820;
     private String pin = "";
 
-    public ClipAdapter(ExecutorService executor, Listener listener) {
-        this.executor = executor;
+    public ClipAdapter(Listener listener) {
         this.listener = listener;
     }
 
+    public void shutdown() {
+        executor.shutdownNow();
+    }
+
+    @Override
+    public void onAttachedToRecyclerView(@NonNull RecyclerView recyclerView) {
+        super.onAttachedToRecyclerView(recyclerView);
+        recycler = recyclerView;
+    }
+
     public void setConnection(String host, int port, String pin) {
+        boolean changed = !this.host.equals(host) || this.port != port || !this.pin.equals(pin);
         this.host = host;
         this.port = port;
         this.pin = pin;
+        if (changed) notifyDataSetChanged();
     }
 
     public void setItems(List<ClipItem> newItems) {
+        final List<String> before = shown;
+        final List<String> after = new ArrayList<>(newItems.size());
+        for (ClipItem c : newItems) after.add(signature(c));
+        final List<ClipItem> oldItems = new ArrayList<>(items);
+        final List<ClipItem> nextItems = new ArrayList<>(newItems);
+
+        DiffUtil.DiffResult diff = DiffUtil.calculateDiff(new DiffUtil.Callback() {
+            @Override public int getOldListSize() { return oldItems.size(); }
+            @Override public int getNewListSize() { return nextItems.size(); }
+            @Override public boolean areItemsTheSame(int o, int n) {
+                return oldItems.get(o).fileName.equals(nextItems.get(n).fileName);
+            }
+            @Override public boolean areContentsTheSame(int o, int n) {
+                return before.get(o).equals(after.get(n));
+            }
+        }, false);
+
+        boolean atTop = recycler != null && !recycler.canScrollVertically(-1);
         items.clear();
-        items.addAll(newItems);
-        notifyDataSetChanged();
+        items.addAll(nextItems);
+        shown = after;
+        diff.dispatchUpdatesTo(this);
+        // Keep new clips visible when the user is at the top of the list.
+        if (atTop) recycler.scrollToPosition(0);
+        retryMissingThumbnails();
+    }
+
+    private static String signature(ClipItem c) {
+        return c.sizeBytes + "|" + c.date + "|" + c.durationSec + "|" + c.width + "x" + c.height
+                + "|" + c.isFavorite + "|" + c.downloaded + "|" + c.downloading + "|" + c.downloadProgress;
+    }
+
+    private void retryMissingThumbnails() {
+        if (recycler == null) return;
+        for (int i = 0; i < recycler.getChildCount(); i++) {
+            Holder holder = (Holder) recycler.getChildViewHolder(recycler.getChildAt(i));
+            if (!holder.hasThumb && !holder.thumbPending && !holder.boundFile.isEmpty()) {
+                loadThumbnail(holder, holder.boundFile);
+            }
+        }
     }
 
     public boolean isSelectionMode() {
@@ -87,7 +142,9 @@ public class ClipAdapter extends RecyclerView.Adapter<ClipAdapter.Holder> {
     public void notifyClipUpdated(String fileName) {
         for (int i = 0; i < items.size(); i++) {
             if (items.get(i).fileName.equals(fileName)) {
-                notifyItemChanged(i);
+                // Keep the diff snapshot in step with what is on screen.
+                shown.set(i, signature(items.get(i)));
+                notifyItemChanged(i, PAYLOAD_PROGRESS);
                 return;
             }
         }
@@ -116,6 +173,58 @@ public class ClipAdapter extends RecyclerView.Adapter<ClipAdapter.Holder> {
         holder.txtResBadge.setText(tag.isEmpty() ? item.getResolutionLabel() : (tag + " • " + item.getResolutionLabel()));
         holder.txtFavBadge.setVisibility(item.isFavorite ? View.VISIBLE : View.GONE);
 
+        bindDownloadState(holder, item);
+
+        holder.imgThumb.setClipToOutline(true);
+        Bitmap cached = ApiClient.peekThumbnail(host, port, item.fileName);
+        holder.imgThumb.setImageBitmap(cached);
+        holder.hasThumb = cached != null;
+        holder.thumbPending = false;
+        if (cached == null) loadThumbnail(holder, item.fileName);
+
+        // Resolve the item at click time: unchanged cards are not rebound after a refresh.
+        holder.itemView.setOnClickListener(v -> {
+            ClipItem current = itemOf(holder, item);
+            if (selectionMode) {
+                toggleSelection(current.fileName);
+            } else {
+                listener.onPlayClip(current);
+            }
+        });
+
+        holder.itemView.setOnLongClickListener(v -> {
+            if (!selectionMode) {
+                selectionMode = true;
+            }
+            toggleSelection(item.fileName);
+            return true;
+        });
+
+        holder.btnDownload.setOnClickListener(v -> listener.onDownloadClip(itemOf(holder, item)));
+    }
+
+    @Override
+    public void onBindViewHolder(@NonNull Holder holder, int position, @NonNull List<Object> payloads) {
+        if (payloads.isEmpty()) {
+            onBindViewHolder(holder, position);
+            return;
+        }
+        // Download progress only: leave the thumbnail and the rest of the card alone.
+        bindDownloadState(holder, items.get(position));
+    }
+
+    @Override
+    public void onViewRecycled(@NonNull Holder holder) {
+        holder.boundFile = "";
+        holder.thumbPending = false;
+    }
+
+    private ClipItem itemOf(Holder holder, ClipItem fallback) {
+        int pos = holder.getBindingAdapterPosition();
+        return pos >= 0 && pos < items.size() ? items.get(pos) : fallback;
+    }
+
+    private void bindDownloadState(Holder holder, ClipItem item) {
         if (item.downloading) {
             holder.btnDownload.setEnabled(false);
             holder.btnDownload.setText(item.downloadProgress + "%");
@@ -133,38 +242,28 @@ public class ClipAdapter extends RecyclerView.Adapter<ClipAdapter.Holder> {
             holder.btnDownload.setBackgroundTintList(ContextCompat.getColorStateList(holder.itemView.getContext(), R.color.accent_blue));
             holder.progressDownload.setVisibility(View.GONE);
         }
+    }
 
-        holder.imgThumb.setImageBitmap(null);
-        holder.imgThumb.setClipToOutline(true);
-        final String targetFile = item.fileName;
+    private void loadThumbnail(Holder holder, String targetFile) {
+        final String h = host;
+        final int p = port;
+        final String code = pin;
+        // A list refresh can still arrive after the Activity was destroyed.
+        if (executor.isShutdown()) return;
+        holder.thumbPending = true;
         executor.execute(() -> {
-            Bitmap bmp = ApiClient.fetchThumbnail(host, port, pin, targetFile);
-            if (bmp != null) {
-                mainHandler.post(() -> {
-                    if (targetFile.equals(holder.boundFile)) {
-                        holder.imgThumb.setImageBitmap(bmp);
-                    }
-                });
-            }
+            // The card was recycled or rebound while this request was queued.
+            if (!targetFile.equals(holder.boundFile)) return;
+            Bitmap bmp = ApiClient.fetchThumbnail(h, p, code, targetFile);
+            mainHandler.post(() -> {
+                if (!targetFile.equals(holder.boundFile)) return;
+                holder.thumbPending = false;
+                if (bmp != null) {
+                    holder.imgThumb.setImageBitmap(bmp);
+                    holder.hasThumb = true;
+                }
+            });
         });
-
-        holder.itemView.setOnClickListener(v -> {
-            if (selectionMode) {
-                toggleSelection(item.fileName);
-            } else {
-                listener.onPlayClip(item);
-            }
-        });
-
-        holder.itemView.setOnLongClickListener(v -> {
-            if (!selectionMode) {
-                selectionMode = true;
-            }
-            toggleSelection(item.fileName);
-            return true;
-        });
-
-        holder.btnDownload.setOnClickListener(v -> listener.onDownloadClip(item));
     }
 
     private void toggleSelection(String fileName) {
@@ -174,7 +273,13 @@ public class ClipAdapter extends RecyclerView.Adapter<ClipAdapter.Holder> {
         } else {
             selectedFiles.add(fileName);
         }
-        notifyDataSetChanged();
+        // Only this card changes; leaving selection mode clears its own highlight too.
+        for (int i = 0; i < items.size(); i++) {
+            if (items.get(i).fileName.equals(fileName)) {
+                notifyItemChanged(i);
+                break;
+            }
+        }
         listener.onSelectionChanged(selectedFiles.size(), selectionMode);
     }
 
@@ -193,7 +298,9 @@ public class ClipAdapter extends RecyclerView.Adapter<ClipAdapter.Holder> {
     }
 
     static class Holder extends RecyclerView.ViewHolder {
-        String boundFile = "";
+        volatile String boundFile = "";
+        boolean hasThumb = false;
+        boolean thumbPending = false;
         final LinearLayout cardRoot;
         final ImageView imgThumb;
         final TextView txtResBadge;

@@ -29,6 +29,17 @@ public class ServerDiscovery {
         }
     }
 
+    // IPv4 literal in a private, link-local, loopback or 100.64.0.0/10 range (no DNS lookup)
+    static boolean isLocalIpv4(String host) {
+        if (host == null || !host.matches("\\d{1,3}(\\.\\d{1,3}){3}")) return false;
+        String[] p = host.split("\\.");
+        int a = Integer.parseInt(p[0]);
+        int b = Integer.parseInt(p[1]);
+        if (Integer.parseInt(p[2]) > 255 || Integer.parseInt(p[3]) > 255 || b > 255) return false;
+        return a == 10 || a == 127 || (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 168)
+                || (a == 169 && b == 254) || (a == 100 && b >= 64 && b <= 127);
+    }
+
     public static List<DiscoveredPc> discover(int timeoutMs) {
         Map<String, DiscoveredPc> found = new LinkedHashMap<>();
         try (DatagramSocket socket = new DatagramSocket()) {
@@ -48,7 +59,8 @@ public class ServerDiscovery {
                     if ("AnlikKlip".equals(obj.optString("app"))) {
                         DiscoveredPc pc = new DiscoveredPc();
                         pc.name = obj.optString("name", "PC");
-                        pc.ip = obj.optString("ip", pkt.getAddress().getHostAddress());
+                        // Use the sender address: the "ip" field in the reply can point anywhere
+                        pc.ip = pkt.getAddress().getHostAddress();
                         pc.port = obj.optInt("port", 47820);
                         found.put(pc.ip + ":" + pc.port, pc);
                     }

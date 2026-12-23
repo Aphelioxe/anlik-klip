@@ -979,7 +979,19 @@ void MainWindow::FreeStudioCache() {
     studioMiniThumbs_.clear();
 }
 
+namespace {
+// Katmanda son çizilen durum (yalnızca UI thread'i). Aynıysa DIB yeniden üretilmez.
+struct FxOverlayState {
+    HWND hwnd = nullptr;
+    int type = -1;
+    double u = 0.0;
+    int x = 0, y = 0, w = 0, h = 0;
+};
+FxOverlayState g_fxDrawn;
+}
+
 void MainWindow::DestroyStudioFxOverlay() {
+    g_fxDrawn = {};
     if (studioFxOverlayHwnd_) {
         DestroyWindow(studioFxOverlayHwnd_);
         studioFxOverlayHwnd_ = nullptr;
@@ -1140,6 +1152,14 @@ void MainWindow::SyncStudioFxOverlay() {
     if (!studioPlaying_ && std::abs(studioPlayheadSec_ - activeFx->timelineSec) < 0.04) u = 0.5;
     const double bell = std::sin(u * 3.14159265358979323846);
 
+    const int fxType = static_cast<int>(activeFx->type);
+    if (g_fxDrawn.hwnd == studioFxOverlayHwnd_ && g_fxDrawn.type == fxType && g_fxDrawn.u == u &&
+        g_fxDrawn.x == scrTL.x && g_fxDrawn.y == scrTL.y && g_fxDrawn.w == cw && g_fxDrawn.h == ch &&
+        IsWindowVisible(studioFxOverlayHwnd_)) {
+        SetWindowPos(studioFxOverlayHwnd_, HWND_TOP, scrTL.x, scrTL.y, cw, ch, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        return;
+    }
+
     BITMAPINFO bi{};
     bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
     bi.bmiHeader.biWidth = cw;
@@ -1235,7 +1255,11 @@ void MainWindow::SyncStudioFxOverlay() {
         bf.SourceConstantAlpha = 255;
         bf.AlphaFormat = AC_SRC_ALPHA;
         SetWindowPos(studioFxOverlayHwnd_, HWND_TOP, scrTL.x, scrTL.y, cw, ch, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        UpdateLayeredWindow(studioFxOverlayHwnd_, scrDc, &scrTL, &dstSz, memDc, &srcPt, 0, &bf, ULW_ALPHA);
+        if (UpdateLayeredWindow(studioFxOverlayHwnd_, scrDc, &scrTL, &dstSz, memDc, &srcPt, 0, &bf, ULW_ALPHA)) {
+            g_fxDrawn = { studioFxOverlayHwnd_, fxType, u, static_cast<int>(scrTL.x), static_cast<int>(scrTL.y), cw, ch };
+        } else {
+            g_fxDrawn = {};
+        }
         SelectObject(memDc, oldBm);
     }
     if (hbm) DeleteObject(hbm);
@@ -1782,7 +1806,13 @@ void MainWindow::SyncStudioMediaState(bool forceSeekVideo) {
 }
 
 void MainWindow::UpdateStudioMetrics() {
-    if (!studioOpen_ || trimBusy_ || !studioPlaying_) return;
+    if (!studioOpen_) return;
+    if (!studioPlaying_) {
+        // Duraklatılmışken zamanlayıcı boşuna uyanmasın; StudioTogglePlayPause yeniden kurar.
+        if (hwnd_) KillTimer(hwnd_, ui::TIMER_PLAYER_ID);
+        return;
+    }
+    if (trimBusy_) return;
     if (studioClips_.empty() && studioOverlayClips_.empty()) {
         studioPlaying_ = false;
         studioGapLastTickMs_ = 0;
@@ -1848,10 +1878,12 @@ void MainWindow::UpdateStudioMetrics() {
             GetClientRect(hwnd_, &cli);
             StudioGeometry gm = CalcStudioGeom(cli.right, cli.bottom, static_cast<int>(dpi_));
             double visSec = std::max(1.0, static_cast<double>(gm.tlViewRc.right - gm.tlViewRc.left) / studioPxPerSec_);
+            // PaintStudio ile aynı üst sınır
+            const double maxScroll = std::max(0.0, StudioTotalDuration() + 4.0 - (gm.tlViewRc.right - gm.tlViewRc.left) / studioPxPerSec_);
             if (studioPlayheadSec_ > studioTimelineScrollSec_ + visSec * 0.92) {
-                studioTimelineScrollSec_ = studioPlayheadSec_ - visSec * 0.25;
+                studioTimelineScrollSec_ = std::max(0.0, std::min(studioPlayheadSec_ - visSec * 0.25, maxScroll));
             } else if (studioPlayheadSec_ < studioTimelineScrollSec_) {
-                studioTimelineScrollSec_ = std::max(0.0, studioPlayheadSec_ - 0.5);
+                studioTimelineScrollSec_ = std::max(0.0, std::min(studioPlayheadSec_ - 0.5, maxScroll));
             }
             if (hidVideoWindow) InvalidateRect(hwnd_, &gm.stageRc, FALSE);
             RECT tlRedraw{ 0, gm.toolY, cli.right, cli.bottom };
@@ -1942,12 +1974,15 @@ void MainWindow::UpdateStudioMetrics() {
         StudioGeometry gm = CalcStudioGeom(cli.right, cli.bottom, static_cast<int>(dpi_));
         double visSec = std::max(1.0, static_cast<double>(gm.tlViewRc.right - gm.tlViewRc.left) / studioPxPerSec_);
         bool scrolled = false;
+        // PaintStudio ile aynı üst sınır; yoksa sona yakın her tik tam yeniden çizim yapar
+        const double maxScroll = std::max(0.0, StudioTotalDuration() + 4.0 - (gm.tlViewRc.right - gm.tlViewRc.left) / studioPxPerSec_);
+        const double oldScroll = studioTimelineScrollSec_;
         if (studioPlayheadSec_ > studioTimelineScrollSec_ + visSec * 0.92) {
-            studioTimelineScrollSec_ = studioPlayheadSec_ - visSec * 0.25;
-            scrolled = true;
+            studioTimelineScrollSec_ = std::max(0.0, std::min(studioPlayheadSec_ - visSec * 0.25, maxScroll));
+            scrolled = std::abs(studioTimelineScrollSec_ - oldScroll) > 1e-6;
         } else if (studioPlayheadSec_ < studioTimelineScrollSec_) {
-            studioTimelineScrollSec_ = std::max(0.0, studioPlayheadSec_ - 0.5);
-            scrolled = true;
+            studioTimelineScrollSec_ = std::max(0.0, std::min(studioPlayheadSec_ - 0.5, maxScroll));
+            scrolled = std::abs(studioTimelineScrollSec_ - oldScroll) > 1e-6;
         }
         bool fxNow = false;
         for (const auto& fx : studioTransitions_) {
@@ -2327,6 +2362,7 @@ void MainWindow::StudioTogglePlayPause() {
         if (studioPlayheadSec_ >= tot - 0.08) studioPlayheadSec_ = 0.0;
         studioGapLastTickMs_ = GetTickCount64();
         SyncStudioMediaState(true);
+        if (hwnd_) SetTimer(hwnd_, ui::TIMER_PLAYER_ID, 33, nullptr);
     } else {
         studioGapLastTickMs_ = 0;
         if (studioPlayer_) studioPlayer_->Pause();
@@ -3824,6 +3860,9 @@ void MainWindow::PaintStudio(HDC dstDc, int cw, int ch) {
                         g.SetClip(Gdiplus::RectF(bx + 2.0f, (float)(gm.v2Top + 2), std::max(1.0f, bw - 4.0f), (float)(gm.v2H - 4)), Gdiplus::CombineModeIntersect);
                         int tileW = std::max(S(44), (gm.v2H * 16) / 9);
                         for (float ttx = bx + 2.0f; ttx < bx + bw - 2.0f; ttx += static_cast<float>(tileW + 2)) {
+                            // Görünmeyen karoları çizme
+                            if (ttx > static_cast<float>(cw)) break;
+                            if (ttx + static_cast<float>(tileW) < static_cast<float>(gm.hdrW)) continue;
                             g.DrawImage(&bmp, ttx, static_cast<Gdiplus::REAL>(gm.v2Top + 2),
                                 static_cast<Gdiplus::REAL>(tileW), static_cast<Gdiplus::REAL>(gm.v2H - 4));
                         }
@@ -3984,6 +4023,9 @@ void MainWindow::PaintStudio(HDC dstDc, int cw, int ch) {
                     g.SetClip(Gdiplus::RectF(bx + 2.0f, (float)(gm.v1Top + 2), std::max(1.0f, bw - 4.0f), (float)(gm.v1H - 4)), Gdiplus::CombineModeIntersect);
                     int tileW = std::max(S(56), (gm.v1H * 16) / 9);
                     for (float tx = bx + 2.0f; tx < bx + bw - 2.0f; tx += static_cast<float>(tileW + 2)) {
+                        // Görünmeyen karoları çizme
+                        if (tx > static_cast<float>(cw)) break;
+                        if (tx + static_cast<float>(tileW) < static_cast<float>(gm.hdrW)) continue;
                         g.DrawImage(&bmp, tx, static_cast<Gdiplus::REAL>(gm.v1Top + 2),
                             static_cast<Gdiplus::REAL>(tileW), static_cast<Gdiplus::REAL>(gm.v1H - 4));
                     }
@@ -4035,7 +4077,10 @@ void MainWindow::PaintStudio(HDC dstDc, int cw, int ch) {
                 Gdiplus::SolidBrush brWave(Gc(45, 212, 191, 205));
                 float midY = static_cast<float>(gm.a1Top + gm.a1H / 2 + S(4));
                 float maxHalf = static_cast<float>(gm.a1H - S(16)) * 0.5f;
-                for (int b = 0; b < bars; ++b) {
+                // Yalnızca görünen x aralığındaki çubuklar
+                const int bFirst = std::max(0, static_cast<int>(std::floor((static_cast<float>(gm.hdrW) - (bx + 4.0f)) / 3.0f)) - 1);
+                const int bLast = std::min(bars, static_cast<int>(std::ceil((static_cast<float>(cw) - (bx + 4.0f)) / 3.0f)) + 1);
+                for (int b = bFirst; b < bLast; ++b) {
                     double frac = u0 + (u1 - u0) * (static_cast<double>(b) / bars);
                     size_t pidx = std::min(c.wavePeaks.size() - 1, static_cast<size_t>(frac * c.wavePeaks.size()));
                     float amp = std::min(1.0f, c.wavePeaks[pidx] * gainScale);
@@ -4191,7 +4236,10 @@ void MainWindow::PaintStudio(HDC dstDc, int cw, int ch) {
                     Gdiplus::SolidBrush brMw(Gc(224, 195, 255, 200));
                     float midY = static_cast<float>(gm.m1Top + gm.m1H / 2 + S(4));
                     float maxHalf = static_cast<float>(gm.m1H - S(16)) * 0.5f;
-                    for (int b = 0; b < bars; ++b) {
+                    // Yalnızca görünen x aralığındaki çubuklar
+                    const int bFirst = std::max(0, static_cast<int>(std::floor((static_cast<float>(gm.hdrW) - (bx + 4.0f)) / 3.0f)) - 1);
+                    const int bLast = std::min(bars, static_cast<int>(std::ceil((static_cast<float>(cw) - (bx + 4.0f)) / 3.0f)) + 1);
+                    for (int b = bFirst; b < bLast; ++b) {
                         double frac = u0 + (u1 - u0) * (static_cast<double>(b) / bars);
                         size_t pidx = std::min(m.wavePeaks.size() - 1, static_cast<size_t>(frac * m.wavePeaks.size()));
                         float amp = std::min(1.0f, m.wavePeaks[pidx] * gScale);

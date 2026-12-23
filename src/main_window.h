@@ -8,6 +8,7 @@
 #include "recorder_app.h"
 #include <atomic>
 #include <condition_variable>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -18,6 +19,7 @@
 
 class HotkeyEngine;
 struct IMFPMediaPlayer;
+namespace Gdiplus { class CachedBitmap; }
 
 class MainWindow {
 public:
@@ -66,6 +68,10 @@ private:
     void StartThumbnailWorker();
     void StopThumbnailWorker();
     void ClearThumbnails();
+    void ForgetThumbnail(const std::wstring& path);
+    void ForgetCardThumbs();
+    void FlushPendingSettings();
+    void ApplySliderSettings();
     void ClampScroll();
 
     // Embedded MFPlay player + trimmer
@@ -94,7 +100,7 @@ private:
         RECT rc{};
         bool enabled = true;
     };
-    void PaintWindow(HDC hdc);
+    void PaintWindow(HDC hdc, const RECT& dirty);
     void FreeBackbuffer();
     void UpdateLayoutForSize(int cw, int ch);
     RECT GetGridViewportRect() const;
@@ -486,9 +492,31 @@ private:
     // Clips & thumbnails (kept only while MainWindow is open)
     std::vector<ClipItem> clips_;
     std::unordered_map<std::wstring, HBITMAP> thumbBmps_;
-    std::atomic<bool> thumbStop_{false};
-    std::atomic<uint64_t> thumbGen_{0};
     std::thread thumbThread_;
+    // thumbMtx_: thumbQueue_, thumbPending_, thumbTicket_, thumbQuit_
+    std::mutex thumbMtx_;
+    std::condition_variable thumbCv_;
+    std::deque<std::wstring> thumbQueue_;
+    std::unordered_map<std::wstring, uint64_t> thumbPending_;
+    uint64_t thumbTicket_ = 0;
+    bool thumbQuit_ = false;
+
+    // UI thread only: pre-scaled card thumbnails and static backdrop
+    struct CardThumb {
+        HBITMAP src = nullptr;
+        int w = 0, h = 0;
+        Gdiplus::CachedBitmap* cached = nullptr;
+    };
+    std::unordered_map<std::wstring, CardThumb> cardThumbs_;
+    HDC bgDc_ = nullptr;
+    HBITMAP bgBmp_ = nullptr;
+    HGDIOBJ bgOld_ = nullptr;
+
+    bool cfgApplyPending_ = false;
+    bool uiAnimSuspended_ = false;
+    double paintedPosSec_ = -1.0;
+    bool paintedPlaying_ = false;
+    bool paintedCopyFeedback_ = false;
 
     std::wstring footerMsg_;
     std::vector<AudioDeviceInfo> micDevices_;

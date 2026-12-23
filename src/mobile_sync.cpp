@@ -4,6 +4,7 @@
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
 #include <windows.h>
+#include <bcrypt.h>
 #include <objidl.h>
 #include <gdiplus.h>
 
@@ -13,14 +14,65 @@
 #include "config.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <random>
 #include <sstream>
+#include <system_error>
+
+#ifdef _MSC_VER
+#pragma comment(lib, "bcrypt.lib")
+#endif
 
 namespace {
 
 constexpr uint16_t kUdpDiscoveryPort = 47821;
+constexpr size_t kThumbCacheMax = 200; // ~10-15 KB/JPEG, birkaç MB
+
+// Connection limits: a LAN peer must not be able to exhaust threads or memory.
+constexpr size_t kMaxClients = 64;
+constexpr size_t kMaxClientsPerIp = 16;
+constexpr ULONGLONG kHeaderDeadlineMs = 10000;
+
+// PIN guessing limits.
+constexpr int kFreeFailures = 10;                       // per IP, before lockout starts
+constexpr ULONGLONG kLockBaseMs = 30000;                // doubles per further failure
+constexpr int kGlobalFailures = 100;                    // all unpaired IPs together...
+constexpr ULONGLONG kGlobalWindowMs = 10 * 60 * 1000;   // ...per this window
+
+// Sent with every response. No CORS headers on purpose: the embedded page is same-origin.
+#define AK_SECURITY_HEADERS \
+    "X-Content-Type-Options: nosniff\r\n" \
+    "Referrer-Policy: no-referrer\r\n" \
+    "Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; " \
+    "connect-src 'self'; img-src 'self'; media-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n"
+
+bool IsLocalNetworkAddress(uint32_t ipHost) {
+    const uint32_t b0 = ipHost >> 24;
+    const uint32_t b1 = (ipHost >> 16) & 0xFF;
+    return b0 == 10 || b0 == 127 || (b0 == 192 && b1 == 168) || (b0 == 172 && b1 >= 16 && b1 <= 31) ||
+           (b0 == 169 && b1 == 254) || (b0 == 100 && b1 >= 64 && b1 <= 127);
+}
+
+// DNS rebinding guard: only address literals, localhost and this PC's own name may appear in Host.
+bool IsAllowedHost(const std::string& host, uint16_t port) {
+    std::string name = host;
+    unsigned long hostPort = 80;
+    const size_t col = host.rfind(':');
+    if (col != std::string::npos) {
+        name = host.substr(0, col);
+        hostPort = strtoul(host.c_str() + col + 1, nullptr, 10);
+    }
+    if (hostPort != port || name.empty()) return false;
+    in_addr ip{};
+    if (inet_pton(AF_INET, name.c_str(), &ip) == 1) return true;
+    if (_stricmp(name.c_str(), "localhost") == 0) return true;
+    char pc[256] = {};
+    DWORD pcLen = sizeof(pc);
+    if (!GetComputerNameExA(ComputerNameDnsHostname, pc, &pcLen) || !pc[0]) return false;
+    return _stricmp(name.c_str(), pc) == 0 || _stricmp(name.c_str(), (std::string(pc) + ".local").c_str()) == 0;
+}
 
 struct WsaScope {
     bool ok = false;
@@ -117,6 +169,20 @@ bool IsSafeMp4FileName(const std::wstring& name) {
     if (name.find(L"..") != std::wstring::npos) return false;
     if (name.find(L'\\') != std::wstring::npos || name.find(L'/') != std::wstring::npos) return false;
     if (name.find(L':') != std::wstring::npos) return false;
+    // An embedded NUL would truncate the path seen by Win32 and skip the .mp4 check below.
+    for (wchar_t ch : name) {
+        if (ch < 0x20 || wcschr(L"\"*?<>|", ch)) return false;
+    }
+    // Reserved device names resolve to devices even with an extension.
+    std::wstring stem = name.substr(0, name.find(L'.'));
+    while (!stem.empty() && stem.back() == L' ') stem.pop_back();
+    for (const wchar_t* dev : {L"CON", L"PRN", L"AUX", L"NUL", L"CONIN$", L"CONOUT$"}) {
+        if (_wcsicmp(stem.c_str(), dev) == 0) return false;
+    }
+    if (stem.size() == 4 && (_wcsnicmp(stem.c_str(), L"COM", 3) == 0 || _wcsnicmp(stem.c_str(), L"LPT", 3) == 0) &&
+        (iswdigit(stem[3]) || stem[3] == 0x00B9 || stem[3] == 0x00B2 || stem[3] == 0x00B3)) {
+        return false;
+    }
     return name.size() > 4 && _wcsicmp(name.c_str() + name.size() - 4, L".mp4") == 0;
 }
 
@@ -133,17 +199,18 @@ bool SendAll(SOCKET s, const char* data, size_t len) {
 
 void SendHttpResponse(SOCKET s, int code, const char* statusText, const char* contentType,
                       const std::string& body, const std::string& extraHeaders = "") {
-    char hdr[1024];
+    char hdr[2048];
     int n = snprintf(hdr, sizeof(hdr),
         "HTTP/1.1 %d %s\r\n"
         "Content-Type: %s\r\n"
         "Content-Length: %zu\r\n"
-        "Access-Control-Allow-Origin: *\r\n"
+        AK_SECURITY_HEADERS
         "Cache-Control: no-store\r\n"
         "Connection: close\r\n"
         "%s\r\n",
         code, statusText, contentType, body.size(), extraHeaders.c_str());
-    if (n > 0) SendAll(s, hdr, static_cast<size_t>(n));
+    if (n <= 0 || n >= static_cast<int>(sizeof(hdr))) return;
+    SendAll(s, hdr, static_cast<size_t>(n));
     if (!body.empty()) SendAll(s, body.data(), body.size());
 }
 
@@ -181,27 +248,34 @@ a.dl{background:#16a34a;color:#fff} button.pv{background:#334155;color:#fff}
 video{width:100%;border-radius:10px;margin-top:8px;background:#000}
 </style></head><body>
 <h1>Anlık Klip</h1><div class="sub" id="st">PC bağlantısı için PIN girin</div>
-<div class="row"><input id="pin" placeholder="6 haneli PIN" inputmode="numeric"><button onclick="load()">Bağlan</button></div>
+<div class="row"><input id="pin" placeholder="6 haneli PIN" inputmode="numeric"><button id="go">Bağlan</button></div>
 <div id="list"></div>
 <script>
 const p=new URLSearchParams(location.search).get('pin')||localStorage.getItem('ak_pin')||'';
 document.getElementById('pin').value=p;
+document.getElementById('go').addEventListener('click',load);
+// Keep the PIN out of the address bar and browser history.
+if(location.search)history.replaceState(null,'',location.pathname);
+function make(tag,cls,text){const e=document.createElement(tag);if(cls)e.className=cls;if(text!==undefined)e.textContent=text;return e;}
 async function load(){
   const pin=document.getElementById('pin').value.trim();
   if(!pin)return; localStorage.setItem('ak_pin',pin);
-  const r=await fetch('/api/clips?pin='+encodeURIComponent(pin));
-  if(!r.ok){document.getElementById('st').textContent='PIN hatalı veya erişim reddedildi.';return;}
+  const r=await fetch('/api/clips',{headers:{'X-Pin':pin}});
+  if(!r.ok){document.getElementById('st').textContent=r.status===429?'Çok fazla hatalı deneme. Biraz bekleyip tekrar deneyin.':'PIN hatalı veya erişim reddedildi.';return;}
   const items=await r.json();
   document.getElementById('st').textContent=items.length+' klip hazır';
-  const el=document.getElementById('list'); el.innerHTML='';
+  const el=document.getElementById('list'); el.textContent='';
   items.forEach(c=>{
-    const d=document.createElement('div'); d.className='card';
+    const d=make('div','card');
     const url='/api/clip?file='+encodeURIComponent(c.fileName)+'&pin='+encodeURIComponent(pin);
     const mb=(c.sizeBytes/(1024*1024)).toFixed(1);
-    d.innerHTML=`<div class="title">${c.isFavorite?'★ ':''}${c.fileName}</div>
-      <div class="meta">${c.height}p • ${Math.round(c.durationSec)} sn • ${mb} MB • ${c.date}</div>
-      <div class="acts"><button class="pv" onclick="prev(this,'${url}')">İzle</button>
-      <a class="dl" href="${url}" download="${c.fileName}">Telefona İndir</a></div>`;
+    // File names are untrusted: only textContent and element properties, never HTML.
+    d.appendChild(make('div','title',(c.isFavorite?'★ ':'')+c.fileName));
+    d.appendChild(make('div','meta',`${c.height}p • ${Math.round(c.durationSec)} sn • ${mb} MB • ${c.date}`));
+    const acts=make('div','acts');
+    const pv=make('button','pv','İzle'); pv.addEventListener('click',()=>prev(pv,url));
+    const dl=make('a','dl','Telefona İndir'); dl.href=url; dl.download=c.fileName;
+    acts.appendChild(pv); acts.appendChild(dl); d.appendChild(acts);
     el.appendChild(d);
   });
 }
@@ -217,12 +291,14 @@ MobileSyncServer::~MobileSyncServer() {
 }
 
 std::wstring MobileSyncServer::GenerateRandomPin() {
-    std::random_device rd;
-    std::mt19937 gen(rd());
-    std::uniform_int_distribution<int> dist(100000, 999999);
-    wchar_t buf[16] = {};
-    swprintf(buf, 16, L"%d", dist(gen));
-    return buf;
+    uint32_t v = 0;
+    do {
+        if (BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(&v), sizeof(v), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) {
+            std::random_device rd;
+            v = rd();
+        }
+    } while (v >= 4294800000u); // rejection sampling: 4772 * 900000
+    return std::to_wstring(100000 + v % 900000);
 }
 
 std::wstring MobileSyncServer::DetectPrimaryLanIpv4() {
@@ -284,6 +360,7 @@ bool MobileSyncServer::Start(const std::wstring& clipsDir, uint16_t httpPort, co
     {
         std::lock_guard<std::mutex> lk(cfgMutex_);
         clipsDir_ = clipsDir;
+        if (pin_ != pin) ResetAuthState();
         pin_ = pin;
         lanIp_ = DetectPrimaryLanIpv4();
         lastError_.clear();
@@ -312,8 +389,9 @@ bool MobileSyncServer::Start(const std::wstring& clipsDir, uint16_t httpPort, co
         lastError_ = L"TCP soketi açılamadı.";
         return false;
     }
-    BOOL reuse = TRUE;
-    setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+    // Exclusive bind: no other process may share or shadow the port and capture PINs.
+    BOOL exclusive = TRUE;
+    setsockopt(ls, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&exclusive), sizeof(exclusive));
 
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
@@ -335,7 +413,7 @@ bool MobileSyncServer::Start(const std::wstring& clipsDir, uint16_t httpPort, co
     // Best-effort UDP discovery socket on port 47821
     SOCKET us = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (us != INVALID_SOCKET) {
-        setsockopt(us, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+        setsockopt(us, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&exclusive), sizeof(exclusive));
         BOOL bcast = TRUE;
         setsockopt(us, SOL_SOCKET, SO_BROADCAST, reinterpret_cast<const char*>(&bcast), sizeof(bcast));
         sockaddr_in uaddr{};
@@ -374,12 +452,24 @@ void MobileSyncServer::Stop() {
     }
     if (httpThread_.joinable()) httpThread_.join();
     if (udpThread_.joinable()) udpThread_.join();
+    {
+        // Handler threads use this object: interrupt their I/O and wait until all of them have left.
+        std::unique_lock<std::mutex> lk(clientsMutex_);
+        while (!clients_.empty()) {
+            for (const auto& cl : clients_) {
+                shutdown(static_cast<SOCKET>(cl.first), SD_BOTH);
+                CancelIoEx(reinterpret_cast<HANDLE>(cl.first), nullptr);
+            }
+            clientsCv_.wait_for(lk, std::chrono::milliseconds(50));
+        }
+    }
     if (running_.exchange(false)) {
         WSACleanup();
         Logger::Log("MobileSyncServer: stopped");
     }
     std::lock_guard<std::mutex> lk(thumbMutex_);
     thumbCache_.clear();
+    thumbLru_.clear();
 }
 
 void MobileSyncServer::UpdateConfig(const std::wstring& clipsDir, uint16_t httpPort, const std::wstring& pin) {
@@ -387,6 +477,7 @@ void MobileSyncServer::UpdateConfig(const std::wstring& clipsDir, uint16_t httpP
     {
         std::lock_guard<std::mutex> lk(cfgMutex_);
         clipsDir_ = clipsDir;
+        if (pin_ != pin) ResetAuthState();
         pin_ = pin;
         lanIp_ = DetectPrimaryLanIpv4();
     }
@@ -427,8 +518,80 @@ void MobileSyncServer::HttpAcceptLoop() {
         DWORD tv = 15000;
         setsockopt(cs, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
         setsockopt(cs, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
-        std::thread(&MobileSyncServer::HandleHttpClient, this, static_cast<uintptr_t>(cs)).detach();
+        const uint32_t peerIp = ntohl(cli.sin_addr.s_addr);
+        const uintptr_t sockVal = static_cast<uintptr_t>(cs);
+        std::lock_guard<std::mutex> lk(clientsMutex_);
+        size_t samePeer = 0;
+        for (const auto& cl : clients_) {
+            if (cl.second == peerIp) ++samePeer;
+        }
+        if (clients_.size() >= kMaxClients || samePeer >= kMaxClientsPerIp) {
+            closesocket(cs);
+            continue;
+        }
+        try {
+            clients_.emplace_back(sockVal, peerIp);
+            std::thread(&MobileSyncServer::ServeClient, this, sockVal, peerIp).detach();
+        } catch (const std::exception&) {
+            if (!clients_.empty() && clients_.back().first == sockVal) clients_.pop_back();
+            closesocket(cs);
+        }
     }
+}
+
+void MobileSyncServer::ServeClient(uintptr_t sockVal, uint32_t peerIp) {
+    try {
+        HandleHttpClient(sockVal, peerIp);
+    } catch (...) {
+        // An exception leaving a thread would terminate the whole recorder.
+    }
+    // The socket is closed only here, under the lock, so Stop() never touches a recycled handle.
+    std::lock_guard<std::mutex> lk(clientsMutex_);
+    for (auto it = clients_.begin(); it != clients_.end(); ++it) {
+        if (it->first == sockVal) {
+            clients_.erase(it);
+            break;
+        }
+    }
+    closesocket(static_cast<SOCKET>(sockVal));
+    clientsCv_.notify_all();
+}
+
+void MobileSyncServer::ResetAuthState() {
+    std::lock_guard<std::mutex> lk(authMutex_);
+    peers_.clear();
+    globalFailures_ = 0;
+    globalWindowStart_ = 0;
+}
+
+int MobileSyncServer::CheckPin(uint32_t peerIp, const std::string& gotPin, const std::wstring& expectedPin) {
+    if (gotPin.empty() || expectedPin.empty()) return 401; // no guess was made
+    std::lock_guard<std::mutex> lk(authMutex_);
+    const ULONGLONG now = GetTickCount64();
+    if (peers_.size() >= 1024 && peers_.find(peerIp) == peers_.end()) peers_.clear();
+    PeerAuth& peer = peers_[peerIp];
+    if (now < peer.lockedUntil) return 429;
+    if (now - globalWindowStart_ > kGlobalWindowMs) {
+        globalWindowStart_ = now;
+        globalFailures_ = 0;
+    }
+    // A device that already proved the PIN is not locked out by someone else's guessing.
+    if (!peer.paired && globalFailures_ >= kGlobalFailures) return 429;
+    if (Utf8ToWide(gotPin) == expectedPin) {
+        peer.failures = 0;
+        peer.paired = true;
+        return 0;
+    }
+    // A stale client repeating the same old PIN is not guessing.
+    if (gotPin != peer.lastBadPin) {
+        peer.lastBadPin = gotPin;
+        ++peer.failures;
+        if (!peer.paired) ++globalFailures_;
+        if (peer.failures >= kFreeFailures) {
+            peer.lockedUntil = now + (kLockBaseMs << std::min(peer.failures - kFreeFailures, 7));
+        }
+    }
+    return 401;
 }
 
 void MobileSyncServer::UdpDiscoveryLoop() {
@@ -439,6 +602,8 @@ void MobileSyncServer::UdpDiscoveryLoop() {
     std::string hostUtf8 = JsonEscape(WideToUtf8(hostW));
 
     char buf[512];
+    ULONGLONG windowStart = 0;
+    int replies = 0;
     while (!stop_.load()) {
         sockaddr_in from{};
         int fromLen = sizeof(from);
@@ -448,7 +613,16 @@ void MobileSyncServer::UdpDiscoveryLoop() {
             continue;
         }
         buf[r] = '\0';
+        // Answer only local-network sources, at a bounded rate (no internet reflection).
+        if (!IsLocalNetworkAddress(ntohl(from.sin_addr.s_addr))) continue;
+        const ULONGLONG now = GetTickCount64();
+        if (now - windowStart >= 1000) {
+            windowStart = now;
+            replies = 0;
+        }
+        if (replies >= 20) continue;
         if (strncmp(buf, "ANLIKKLIP_DISCOVER", 18) == 0) {
+            ++replies;
             std::string ip = WideToUtf8(LanIp());
             char reply[512];
             int rn = snprintf(reply, sizeof(reply),
@@ -461,27 +635,54 @@ void MobileSyncServer::UdpDiscoveryLoop() {
     }
 }
 
+bool MobileSyncServer::LookupThumb(const std::wstring& key, std::vector<uint8_t>& outJpeg) {
+    std::lock_guard<std::mutex> lk(thumbMutex_);
+    auto it = thumbCache_.find(key);
+    if (it == thumbCache_.end()) return false;
+    thumbLru_.splice(thumbLru_.begin(), thumbLru_, it->second);
+    outJpeg = it->second->second;
+    return true;
+}
+
 bool MobileSyncServer::ExtractJpegThumb(const std::wstring& fullPath, std::vector<uint8_t>& outJpeg) {
-    {
-        std::lock_guard<std::mutex> lk(thumbMutex_);
-        auto it = thumbCache_.find(fullPath);
-        if (it != thumbCache_.end()) {
-            outJpeg = it->second;
-            return !outJpeg.empty();
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExW(fullPath.c_str(), GetFileExInfoStandard, &fad)) return false;
+    wchar_t stamp[64] = {};
+    swprintf(stamp, 64, L"|%08lx%08lx|%08lx%08lx", fad.nFileSizeHigh, fad.nFileSizeLow,
+        fad.ftLastWriteTime.dwHighDateTime, fad.ftLastWriteTime.dwLowDateTime);
+    const std::wstring key = fullPath + stamp;
+    if (LookupThumb(key, outJpeg)) return true;
+
+    // Aynı anda tek çözme: oyun sırasında paralel Media Foundation yükü olmasın.
+    // İşlem ömürlü: ayrık istemci iş parçacıkları sunucudan sonra da bekliyor olabilir.
+    static std::mutex decodeMutex;
+    std::lock_guard<std::mutex> decodeLock(decodeMutex);
+    if (stop_.load()) return false;
+    if (LookupThumb(key, outJpeg)) return true;
+
+    struct LowPriority {
+        int prev = GetThreadPriority(GetCurrentThread());
+        LowPriority() { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); }
+        ~LowPriority() {
+            if (prev != THREAD_PRIORITY_ERROR_RETURN) SetThreadPriority(GetCurrentThread(), prev);
         }
-    }
+    } lowPriority;
 
     ComScope com(COINIT_MULTITHREADED);
     HBITMAP hbmp = DecodeClipThumbnail(fullPath, 320, 180);
     if (!hbmp) return false;
 
-    Gdiplus::GdiplusStartupInput gsi;
-    ULONG_PTR gdipToken = 0;
-    Gdiplus::GdiplusStartup(&gdipToken, &gsi, nullptr);
+    // GDI+ süreç başına bir kez açılır; küçük resim başına aç/kapa yapılmaz.
+    static const ULONG_PTR gdipToken = [] {
+        Gdiplus::GdiplusStartupInput gsi;
+        ULONG_PTR token = 0;
+        Gdiplus::GdiplusStartup(&token, &gsi, nullptr);
+        return token;
+    }();
+    (void)gdipToken;
 
     CLSID jpegClsid{};
     if (!GetJpegEncoderClsid(jpegClsid)) {
-        if (gdipToken) Gdiplus::GdiplusShutdown(gdipToken);
         DeleteObject(hbmp);
         return false;
     }
@@ -513,31 +714,39 @@ bool MobileSyncServer::ExtractJpegThumb(const std::wstring& fullPath, std::vecto
             }
         }
     }
-    if (gdipToken) Gdiplus::GdiplusShutdown(gdipToken);
     DeleteObject(hbmp);
 
     if (ok) {
         std::lock_guard<std::mutex> lk(thumbMutex_);
-        if (thumbCache_.size() >= 24) thumbCache_.clear();
-        thumbCache_[fullPath] = outJpeg;
+        thumbLru_.emplace_front(key, outJpeg);
+        thumbCache_[key] = thumbLru_.begin();
+        if (thumbLru_.size() > kThumbCacheMax) {
+            thumbCache_.erase(thumbLru_.back().first);
+            thumbLru_.pop_back();
+        }
     }
     return ok;
 }
 
-void MobileSyncServer::HandleHttpClient(uintptr_t sockVal) {
+void MobileSyncServer::HandleHttpClient(uintptr_t sockVal, uint32_t peerIp) {
     SOCKET s = static_cast<SOCKET>(sockVal);
     std::string req;
     req.reserve(2048);
     char tmp[2048];
+    // One deadline for the whole request head, so trickled bytes cannot hold a thread forever.
+    const ULONGLONG deadline = GetTickCount64() + kHeaderDeadlineMs;
     while (req.find("\r\n\r\n") == std::string::npos && req.size() < 8192) {
+        const ULONGLONG now = GetTickCount64();
+        if (now >= deadline || stop_.load()) return;
+        DWORD wait = static_cast<DWORD>(deadline - now);
+        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&wait), sizeof(wait));
         int r = recv(s, tmp, sizeof(tmp), 0);
         if (r <= 0) break;
         req.append(tmp, static_cast<size_t>(r));
     }
 
     size_t lineEnd = req.find("\r\n");
-    if (lineEnd == std::string::npos) {
-        closesocket(s);
+    if (lineEnd == std::string::npos || req.find("\r\n\r\n") == std::string::npos) {
         return;
     }
     std::string reqLine = req.substr(0, lineEnd);
@@ -545,15 +754,8 @@ void MobileSyncServer::HandleHttpClient(uintptr_t sockVal) {
     std::string method, target;
     iss >> method >> target;
 
-    if (method == "OPTIONS") {
-        SendHttpResponse(s, 204, "No Content", "text/plain", "",
-            "Access-Control-Allow-Headers: X-Pin, Range\r\nAccess-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n");
-        closesocket(s);
-        return;
-    }
     if (method != "GET" && method != "HEAD") {
         SendHttpResponse(s, 405, "Method Not Allowed", "application/json", "{\"error\":\"method\"}");
-        closesocket(s);
         return;
     }
 
@@ -565,15 +767,8 @@ void MobileSyncServer::HandleHttpClient(uintptr_t sockVal) {
         query = target.substr(qpos + 1);
     }
 
-    if (path == "/" || path == "/index.html") {
-        SendHttpResponse(s, 200, "OK", "text/html; charset=utf-8",
-            (method == "HEAD") ? std::string() : std::string(kMobileWebHtml));
-        closesocket(s);
-        return;
-    }
-
     // Extract headers (X-Pin and Range)
-    std::string hdrPin, hdrRange;
+    std::string hdrPin, hdrRange, hdrHost;
     {
         size_t pos = lineEnd + 2;
         while (pos < req.size()) {
@@ -588,9 +783,21 @@ void MobileSyncServer::HandleHttpClient(uintptr_t sockVal) {
                 if (first != std::string::npos) v = v.substr(first);
                 if (_stricmp(k.c_str(), "X-Pin") == 0) hdrPin = v;
                 else if (_stricmp(k.c_str(), "Range") == 0) hdrRange = v;
+                else if (_stricmp(k.c_str(), "Host") == 0) hdrHost = v;
             }
             pos = nxt + 2;
         }
+    }
+
+    if (!IsAllowedHost(hdrHost, port_.load())) {
+        SendHttpResponse(s, 403, "Forbidden", "application/json", "{\"error\":\"host\"}");
+        return;
+    }
+
+    if (path == "/" || path == "/index.html") {
+        SendHttpResponse(s, 200, "OK", "text/html; charset=utf-8",
+            (method == "HEAD") ? std::string() : std::string(kMobileWebHtml));
+        return;
     }
 
     std::wstring clipsDir, expectedPin;
@@ -601,9 +808,14 @@ void MobileSyncServer::HandleHttpClient(uintptr_t sockVal) {
     }
 
     std::string gotPin = !hdrPin.empty() ? hdrPin : GetQueryParam(query, "pin");
-    if (expectedPin.empty() || Utf8ToWide(gotPin) != expectedPin) {
+    const int auth = CheckPin(peerIp, gotPin, expectedPin);
+    if (auth == 429) {
+        SendHttpResponse(s, 429, "Too Many Requests", "application/json", "{\"error\":\"too_many_attempts\"}",
+            "Retry-After: 30\r\n");
+        return;
+    }
+    if (auth != 0) {
         SendHttpResponse(s, 401, "Unauthorized", "application/json", "{\"error\":\"invalid_pin\"}");
-        closesocket(s);
         return;
     }
 
@@ -611,16 +823,15 @@ void MobileSyncServer::HandleHttpClient(uintptr_t sockVal) {
         wchar_t hostW[128] = L"AnlikKlip-PC";
         DWORD hostLen = 128;
         GetComputerNameW(hostW, &hostLen);
-        auto clips = ScanClipsFolder(clipsDir, GetFavoritesFilePath());
+        const size_t clipCount = CountClips(clipsDir);
         char body[512];
         snprintf(body, sizeof(body),
             "{\"pcName\":\"%s\",\"port\":%u,\"clipCount\":%zu,\"version\":\"1.2.0\"}",
             JsonEscape(WideToUtf8(hostW)).c_str(),
             static_cast<unsigned>(port_.load()),
-            clips.size());
+            clipCount);
         SendHttpResponse(s, 200, "OK", "application/json; charset=utf-8",
             (method == "HEAD") ? std::string() : std::string(body));
-        closesocket(s);
         return;
     }
 
@@ -630,22 +841,20 @@ void MobileSyncServer::HandleHttpClient(uintptr_t sockVal) {
         for (size_t i = 0; i < clips.size(); ++i) {
             const auto& c = clips[i];
             if (i > 0) json += ',';
-            char row[768];
-            snprintf(row, sizeof(row),
-                "{\"fileName\":\"%s\",\"sizeBytes\":%llu,\"durationSec\":%.2f,\"width\":%u,\"height\":%u,\"date\":\"%s\",\"isFavorite\":%s}",
-                JsonEscape(WideToUtf8(c.fileName)).c_str(),
-                static_cast<unsigned long long>(c.fileSizeBytes),
-                c.durationSeconds,
-                c.width,
-                c.height,
-                JsonEscape(WideToUtf8(c.displayDate)).c_str(),
-                c.isFavorite ? "true" : "false");
-            json += row;
+            // Built as a string: a fixed buffer truncated long file names into invalid JSON.
+            char duration[32];
+            snprintf(duration, sizeof(duration), "%.2f", c.durationSeconds);
+            json += "{\"fileName\":\"" + JsonEscape(WideToUtf8(c.fileName)) +
+                    "\",\"sizeBytes\":" + std::to_string(c.fileSizeBytes) +
+                    ",\"durationSec\":" + duration +
+                    ",\"width\":" + std::to_string(c.width) +
+                    ",\"height\":" + std::to_string(c.height) +
+                    ",\"date\":\"" + JsonEscape(WideToUtf8(c.displayDate)) +
+                    "\",\"isFavorite\":" + (c.isFavorite ? "true" : "false") + "}";
         }
         json += "]";
         SendHttpResponse(s, 200, "OK", "application/json; charset=utf-8",
             (method == "HEAD") ? std::string() : json);
-        closesocket(s);
         return;
     }
 
@@ -653,20 +862,17 @@ void MobileSyncServer::HandleHttpClient(uintptr_t sockVal) {
         std::wstring fn = Utf8ToWide(GetQueryParam(query, "file"));
         if (!IsSafeMp4FileName(fn)) {
             SendHttpResponse(s, 400, "Bad Request", "application/json", "{\"error\":\"bad_file\"}");
-            closesocket(s);
             return;
         }
         std::wstring fullPath = clipsDir + L"\\" + fn;
         std::vector<uint8_t> jpeg;
         if (!ExtractJpegThumb(fullPath, jpeg) || jpeg.empty()) {
             SendHttpResponse(s, 404, "Not Found", "application/json", "{\"error\":\"no_thumb\"}");
-            closesocket(s);
             return;
         }
         std::string body(reinterpret_cast<const char*>(jpeg.data()), jpeg.size());
         SendHttpResponse(s, 200, "OK", "image/jpeg", (method == "HEAD") ? std::string() : body,
             "Cache-Control: public, max-age=300\r\n");
-        closesocket(s);
         return;
     }
 
@@ -674,7 +880,6 @@ void MobileSyncServer::HandleHttpClient(uintptr_t sockVal) {
         std::wstring fn = Utf8ToWide(GetQueryParam(query, "file"));
         if (!IsSafeMp4FileName(fn)) {
             SendHttpResponse(s, 400, "Bad Request", "application/json", "{\"error\":\"bad_file\"}");
-            closesocket(s);
             return;
         }
         std::wstring fullPath = clipsDir + L"\\" + fn;
@@ -682,16 +887,18 @@ void MobileSyncServer::HandleHttpClient(uintptr_t sockVal) {
             nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
         if (hf == INVALID_HANDLE_VALUE) {
             SendHttpResponse(s, 404, "Not Found", "application/json", "{\"error\":\"not_found\"}");
-            closesocket(s);
             return;
         }
         LARGE_INTEGER fileSz{};
-        GetFileSizeEx(hf, &fileSz);
+        if (GetFileType(hf) != FILE_TYPE_DISK || !GetFileSizeEx(hf, &fileSz)) {
+            CloseHandle(hf);
+            SendHttpResponse(s, 404, "Not Found", "application/json", "{\"error\":\"not_found\"}");
+            return;
+        }
         const uint64_t totalSz = static_cast<uint64_t>(fileSz.QuadPart);
         if (totalSz == 0) {
             CloseHandle(hf);
             SendHttpResponse(s, 200, "OK", "video/mp4", "");
-            closesocket(s);
             return;
         }
 
@@ -716,7 +923,6 @@ void MobileSyncServer::HandleHttpClient(uintptr_t sockVal) {
                     char cr[64];
                     snprintf(cr, sizeof(cr), "Content-Range: bytes */%llu\r\n", static_cast<unsigned long long>(totalSz));
                     SendHttpResponse(s, 416, "Range Not Satisfiable", "text/plain", "", cr);
-                    closesocket(s);
                     return;
                 }
                 if (rangeEnd >= totalSz) rangeEnd = totalSz - 1;
@@ -727,7 +933,7 @@ void MobileSyncServer::HandleHttpClient(uintptr_t sockVal) {
 
         const uint64_t sendLen = (rangeEnd - rangeStart) + 1;
         std::string utf8Fn = WideToUtf8(fn);
-        char hdr[1024];
+        char hdr[2048]; // security headers + a 220-character name can exceed 1 KB
         int hn = 0;
         if (isPartial) {
             hn = snprintf(hdr, sizeof(hdr),
@@ -737,7 +943,7 @@ void MobileSyncServer::HandleHttpClient(uintptr_t sockVal) {
                 "Content-Range: bytes %llu-%llu/%llu\r\n"
                 "Content-Length: %llu\r\n"
                 "Content-Disposition: inline; filename=\"%s\"\r\n"
-                "Access-Control-Allow-Origin: *\r\n"
+                AK_SECURITY_HEADERS
                 "Connection: close\r\n\r\n",
                 static_cast<unsigned long long>(rangeStart),
                 static_cast<unsigned long long>(rangeEnd),
@@ -751,13 +957,13 @@ void MobileSyncServer::HandleHttpClient(uintptr_t sockVal) {
                 "Accept-Ranges: bytes\r\n"
                 "Content-Length: %llu\r\n"
                 "Content-Disposition: attachment; filename=\"%s\"\r\n"
-                "Access-Control-Allow-Origin: *\r\n"
+                AK_SECURITY_HEADERS
                 "Connection: close\r\n\r\n",
                 static_cast<unsigned long long>(sendLen),
                 utf8Fn.c_str());
         }
 
-        if (hn > 0 && SendAll(s, hdr, static_cast<size_t>(hn)) && method == "GET") {
+        if (hn > 0 && hn < static_cast<int>(sizeof(hdr)) && SendAll(s, hdr, static_cast<size_t>(hn)) && method == "GET") {
             LARGE_INTEGER seekPos{};
             seekPos.QuadPart = static_cast<LONGLONG>(rangeStart);
             SetFilePointerEx(hf, seekPos, nullptr, FILE_BEGIN);
@@ -773,10 +979,8 @@ void MobileSyncServer::HandleHttpClient(uintptr_t sockVal) {
             }
         }
         CloseHandle(hf);
-        closesocket(s);
         return;
     }
 
     SendHttpResponse(s, 404, "Not Found", "application/json", "{\"error\":\"not_found\"}");
-    closesocket(s);
 }

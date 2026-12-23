@@ -1,4 +1,5 @@
 #include "app_updater.h"
+#include "shell_launch.h"
 #include "com_ptr.h"
 
 #include <shellapi.h>
@@ -256,8 +257,9 @@ void AppUpdater::OpenReleasePage() const {
         std::lock_guard<std::mutex> lk(mu_);
         url = releasePageUrl_;
     }
-    if (url.empty()) url = L"https://github.com/Aphelioxe/anlik-klip/releases/latest";
-    ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    // The URL comes from a server reply: only a GitHub page may be opened.
+    if (url.rfind(L"https://github.com/", 0) != 0) url = L"https://github.com/Aphelioxe/anlik-klip/releases/latest";
+    LaunchForUser(url);
 }
 
 void AppUpdater::CheckAsync(HWND targetHwnd, UINT msgId) {

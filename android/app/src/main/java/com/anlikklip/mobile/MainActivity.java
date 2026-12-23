@@ -1,6 +1,10 @@
 package com.anlikklip.mobile;
 
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.Manifest;
+import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
@@ -38,6 +42,9 @@ import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.lang.ref.WeakReference;
+import java.util.HashMap;
+import java.util.Map;
 
 public class MainActivity extends AppCompatActivity implements ClipAdapter.Listener {
     private static final String PREFS = "anlikklip_prefs";
@@ -46,6 +53,15 @@ public class MainActivity extends AppCompatActivity implements ClipAdapter.Liste
     private static final String KEY_PIN = "pin";
     private static final String KEY_AUTO_DL = "auto_dl";
     private static final String KEY_DOWNLOADED = "downloaded_files";
+
+    // Main thread only. Static so a recreated Activity (rotation) does not download a file twice.
+    private static final Map<String, ClipItem> inFlight = new HashMap<>();
+    private static WeakReference<MainActivity> current = new WeakReference<>(null);
+    private static final long SYNC_MS = 10000;
+    private static final long BACKGROUND_SYNC_MS = 30000;
+
+    private boolean inForeground = false;
+    private boolean refreshInFlight = false;
 
     private final ExecutorService netExecutor = Executors.newFixedThreadPool(4);
     private final ExecutorService dlExecutor = Executors.newSingleThreadExecutor();
@@ -79,12 +95,24 @@ public class MainActivity extends AppCompatActivity implements ClipAdapter.Liste
     private String currentPin = "";
     private ClipItem pendingDownloadClip = null;
 
+    // Network of the last successful connection in this process. The server cannot be authenticated,
+    // so the saved PIN is only sent without a tap while the phone stays on that same network.
+    private static Network approvedNetwork;
+    private final ConnectivityManager.NetworkCallback networkCallback = new ConnectivityManager.NetworkCallback() {
+        @Override
+        public void onAvailable(Network network) {
+            mainHandler.post(() -> {
+                if (connected && !network.equals(approvedNetwork)) onNetworkChanged();
+            });
+        }
+    };
+
     private final Runnable autoSyncRunnable = new Runnable() {
         @Override
         public void run() {
             if (connected && swAutoDownload.isChecked()) {
-                refreshClips(true);
-                mainHandler.postDelayed(this, 10000);
+                if (!refreshInFlight) refreshClips(true);
+                mainHandler.postDelayed(this, inForeground ? SYNC_MS : BACKGROUND_SYNC_MS);
             }
         }
     };
@@ -132,8 +160,10 @@ public class MainActivity extends AppCompatActivity implements ClipAdapter.Liste
 
         RecyclerView recycler = findViewById(R.id.recyclerClips);
         recycler.setLayoutManager(new LinearLayoutManager(this));
-        adapter = new ClipAdapter(netExecutor, this);
+        adapter = new ClipAdapter(this);
+        recycler.setItemAnimator(null);
         recycler.setAdapter(adapter);
+        current = new WeakReference<>(this);
 
         SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
         edtIp.setText(sp.getString(KEY_HOST, ""));
@@ -187,8 +217,39 @@ public class MainActivity extends AppCompatActivity implements ClipAdapter.Liste
 
         swipeRefresh.setOnRefreshListener(() -> refreshClips(false));
 
+        ConnectivityManager cm = getSystemService(ConnectivityManager.class);
+        cm.registerDefaultNetworkCallback(networkCallback);
+
         if (!edtIp.getText().toString().trim().isEmpty() && !edtPin.getText().toString().trim().isEmpty()) {
-            connectFromInputs();
+            if (approvedNetwork != null && approvedNetwork.equals(cm.getActiveNetwork())) {
+                connectFromInputs();
+            } else {
+                panelConnect.setVisibility(View.VISIBLE);
+                txtStatus.setText("Kayıtlı PC'ye bağlanmak için Bağlan'a basın");
+            }
+        }
+    }
+
+    private void onNetworkChanged() {
+        connected = false;
+        mainHandler.removeCallbacks(autoSyncRunnable);
+        currentPin = "";
+        adapter.setConnection("", 0, "");
+        allClips.clear();
+        applyFilter();
+        viewStatusDot.setBackgroundResource(R.drawable.bg_dot_offline);
+        panelConnect.setVisibility(View.VISIBLE);
+        txtStatus.setText("Ağ değişti. Bağlanmak için Bağlan'a basın");
+    }
+
+    // Fills in a new target. The saved PIN belongs to the saved PC, so it is not carried to another one.
+    private void setTarget(String host, int port) {
+        edtIp.setText(host);
+        edtPort.setText(String.valueOf(port));
+        SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
+        if (edtPin.getText().toString().trim().equals(sp.getString(KEY_PIN, ""))
+                && (!host.equals(sp.getString(KEY_HOST, "")) || port != sp.getInt(KEY_PORT, 47820))) {
+            edtPin.setText("");
         }
     }
 
@@ -206,13 +267,19 @@ public class MainActivity extends AppCompatActivity implements ClipAdapter.Liste
             String host = uri.getHost();
             int port = uri.getPort() > 0 ? uri.getPort() : 47820;
             String pin = uri.getQueryParameter("pin");
-            if (host != null && !host.isEmpty()) {
-                edtIp.setText(host);
-                edtPort.setText(String.valueOf(port));
-                if (pin != null && !pin.isEmpty()) {
+            if ("http".equalsIgnoreCase(uri.getScheme()) && host != null && !host.isEmpty()) {
+                setTarget(host, port);
+                boolean hasPin = pin != null && !pin.isEmpty();
+                if (hasPin) {
                     edtPin.setText(pin);
                 }
-                connectFromInputs();
+                // Connect at once only for a local address and the code's own PIN
+                if (hasPin && ServerDiscovery.isLocalIpv4(host)) {
+                    connectFromInputs();
+                } else {
+                    panelConnect.setVisibility(View.VISIBLE);
+                    txtStatus.setText("Adresi kontrol edin, PIN girip Bağlan'a basın: " + host + ":" + port);
+                }
                 return;
             }
         } catch (Exception ignored) {
@@ -232,8 +299,7 @@ public class MainActivity extends AppCompatActivity implements ClipAdapter.Liste
                 }
                 if (pcs.size() == 1) {
                     ServerDiscovery.DiscoveredPc pc = pcs.get(0);
-                    edtIp.setText(pc.ip);
-                    edtPort.setText(String.valueOf(pc.port));
+                    setTarget(pc.ip, pc.port);
                     txtStatus.setText("Bulundu: " + pc.name + " (PIN girip Bağlan'a basın)");
                 } else {
                     String[] labels = new String[pcs.size()];
@@ -242,8 +308,7 @@ public class MainActivity extends AppCompatActivity implements ClipAdapter.Liste
                             .setTitle("PC Seçin")
                             .setItems(labels, (d, which) -> {
                                 ServerDiscovery.DiscoveredPc pc = pcs.get(which);
-                                edtIp.setText(pc.ip);
-                                edtPort.setText(String.valueOf(pc.port));
+                                setTarget(pc.ip, pc.port);
                             })
                             .show();
                 }
@@ -266,6 +331,15 @@ public class MainActivity extends AppCompatActivity implements ClipAdapter.Liste
         currentPort = port;
         currentPin = pin;
         txtStatus.setText("Bağlanılıyor...");
+        ConnectivityManager cm = getSystemService(ConnectivityManager.class);
+        Network network = cm.getActiveNetwork();
+        // Bind only to Wi-Fi/Ethernet: when this phone is the PC's hotspot the active network is mobile data,
+        // and a request bound to it could not reach the PC.
+        NetworkCapabilities caps = network == null ? null : cm.getNetworkCapabilities(network);
+        boolean lan = caps != null && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                && (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET));
+        ApiClient.network = lan ? network : null;
 
         netExecutor.execute(() -> {
             try {
@@ -276,6 +350,7 @@ public class MainActivity extends AppCompatActivity implements ClipAdapter.Liste
                         .putString(KEY_PIN, currentPin)
                         .apply();
                 mainHandler.post(() -> {
+                    approvedNetwork = network;
                     connected = true;
                     viewStatusDot.setBackgroundResource(R.drawable.bg_dot_online);
                     adapter.setConnection(currentHost, currentPort, currentPin);
@@ -304,13 +379,22 @@ public class MainActivity extends AppCompatActivity implements ClipAdapter.Liste
             swipeRefresh.setRefreshing(false);
             return;
         }
+        refreshInFlight = true;
         netExecutor.execute(() -> {
             try {
                 List<ClipItem> fetched = ApiClient.fetchClips(currentHost, currentPort, currentPin);
-                for (ClipItem c : fetched) {
-                    c.downloaded = downloadedFiles.contains(c.fileName);
-                }
                 mainHandler.post(() -> {
+                    refreshInFlight = false;
+                    for (ClipItem c : fetched) {
+                        c.downloaded = downloadedFiles.contains(c.fileName);
+                        ClipItem running = inFlight.get(c.fileName);
+                        if (running != null) {
+                            // Progress callbacks now update the new object.
+                            c.downloading = true;
+                            c.downloadProgress = running.downloadProgress;
+                            inFlight.put(c.fileName, c);
+                        }
+                    }
                     allClips.clear();
                     allClips.addAll(fetched);
                     applyFilter();
@@ -325,6 +409,7 @@ public class MainActivity extends AppCompatActivity implements ClipAdapter.Liste
                 });
             } catch (Exception e) {
                 mainHandler.post(() -> {
+                    refreshInFlight = false;
                     swipeRefresh.setRefreshing(false);
                     if (!fromAutoSync) {
                         Toast.makeText(this, "Liste alınamadı: " + e.getMessage(), Toast.LENGTH_SHORT).show();
@@ -400,44 +485,126 @@ public class MainActivity extends AppCompatActivity implements ClipAdapter.Liste
     }
 
     private void startDownload(ClipItem item) {
-        if (item.downloading) return;
+        final String name = item.fileName;
+        ClipItem running = inFlight.get(name);
+        if (running != null) {
+            if (running != item) {
+                item.downloading = true;
+                item.downloadProgress = running.downloadProgress;
+                inFlight.put(name, item);
+                adapter.notifyClipUpdated(name);
+            }
+            return;
+        }
         item.downloading = true;
         item.downloadProgress = 0;
-        adapter.notifyClipUpdated(item.fileName);
+        inFlight.put(name, item);
+        adapter.notifyClipUpdated(name);
 
-        dlExecutor.execute(() -> {
+        dlExecutor.execute(new DownloadTask(getApplicationContext(), mainHandler,
+                currentHost, currentPort, currentPin, item));
+    }
+
+    /** Holds no Activity reference; results go to whichever MainActivity is current. */
+    private static final class DownloadTask implements Runnable {
+        private final Context app;
+        private final Handler main;
+        private final String host;
+        private final int port;
+        private final String pin;
+        private final ClipItem item;
+        final String name;
+
+        DownloadTask(Context app, Handler main, String host, int port, String pin, ClipItem item) {
+            this.app = app;
+            this.main = main;
+            this.host = host;
+            this.port = port;
+            this.pin = pin;
+            this.item = item;
+            this.name = item.fileName;
+        }
+
+        @Override
+        public void run() {
             try {
-                ApiClient.downloadClipToGallery(this, currentHost, currentPort, currentPin, item, pct ->
-                        mainHandler.post(() -> {
-                            item.downloadProgress = pct;
-                            adapter.notifyClipUpdated(item.fileName);
+                ApiClient.downloadClipToGallery(app, host, port, pin, item, pct ->
+                        main.post(() -> {
+                            ClipItem c = inFlight.get(name);
+                            if (c == null) return;
+                            c.downloadProgress = pct;
+                            MainActivity a = current.get();
+                            if (a != null) a.adapter.notifyClipUpdated(name);
                         }));
-                mainHandler.post(() -> {
-                    item.downloading = false;
-                    item.downloaded = true;
-                    item.downloadProgress = 100;
-                    downloadedFiles.add(item.fileName);
-                    getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-                            .putStringSet(KEY_DOWNLOADED, new HashSet<>(downloadedFiles))
-                            .apply();
-                    adapter.notifyClipUpdated(item.fileName);
-                    Toast.makeText(this, item.fileName + " galeriye kaydedildi", Toast.LENGTH_SHORT).show();
-                });
+                main.post(this::onDone);
             } catch (Exception e) {
-                mainHandler.post(() -> {
-                    item.downloading = false;
-                    adapter.notifyClipUpdated(item.fileName);
-                    Toast.makeText(this, "İndirme hatası: " + e.getMessage(), Toast.LENGTH_LONG).show();
-                });
+                main.post(() -> onFailed(e));
             }
-        });
+        }
+
+        private void onDone() {
+            ClipItem c = inFlight.remove(name);
+            SharedPreferences sp = app.getSharedPreferences(PREFS, MODE_PRIVATE);
+            Set<String> saved = new HashSet<>(sp.getStringSet(KEY_DOWNLOADED, new HashSet<>()));
+            saved.add(name);
+            sp.edit().putStringSet(KEY_DOWNLOADED, saved).apply();
+
+            MainActivity a = current.get();
+            if (a != null) {
+                a.downloadedFiles.add(name);
+                for (ClipItem x : a.allClips) {
+                    if (x.fileName.equals(name)) markDone(x);
+                }
+            }
+            if (c != null) markDone(c);
+            if (a != null) a.adapter.notifyClipUpdated(name);
+            Toast.makeText(app, name + " galeriye kaydedildi", Toast.LENGTH_SHORT).show();
+        }
+
+        private void onFailed(Exception e) {
+            ClipItem c = inFlight.remove(name);
+            if (c != null) c.downloading = false;
+            MainActivity a = current.get();
+            if (a != null) a.adapter.notifyClipUpdated(name);
+            Toast.makeText(app, "İndirme hatası: " + e.getMessage(), Toast.LENGTH_LONG).show();
+        }
+
+        private static void markDone(ClipItem c) {
+            c.downloading = false;
+            c.downloaded = true;
+            c.downloadProgress = 100;
+        }
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        boolean returning = !inForeground;
+        inForeground = true;
+        if (returning && connected && swAutoDownload.isChecked()) {
+            // Catch up at once and go back to the short interval.
+            mainHandler.removeCallbacks(autoSyncRunnable);
+            mainHandler.post(autoSyncRunnable);
+        }
+    }
+
+    @Override
+    protected void onStop() {
+        inForeground = false;
+        super.onStop();
     }
 
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        getSystemService(ConnectivityManager.class).unregisterNetworkCallback(networkCallback);
         mainHandler.removeCallbacks(autoSyncRunnable);
         netExecutor.shutdownNow();
-        dlExecutor.shutdownNow();
+        adapter.shutdown();
+        // Queued downloads are dropped with the Activity; the running one finishes and stays in inFlight.
+        for (Runnable r : dlExecutor.shutdownNow()) {
+            if (r instanceof DownloadTask) inFlight.remove(((DownloadTask) r).name);
+        }
+        if (current.get() == this) current = new WeakReference<>(null);
     }
 }

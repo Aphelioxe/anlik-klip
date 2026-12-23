@@ -31,12 +31,21 @@ bool IsH264IDR(const uint8_t* p, size_t n) {
             if (sc > 0 && i + sc < n) {
                 uint8_t nal = p[i + sc] & 0x1F;
                 if (nal == 5) return true;
+                // IDR olmayan dilim görüldü: aynı karede IDR olamaz, gerisini tarama
+                if (nal >= 1 && nal <= 4) return false;
                 i += sc - 1;
             }
         }
     }
     return false;
 }
+
+struct CursorState {
+    HCURSOR handle = nullptr; // nullptr: imleç çizilmeyecek
+    int x = 0;
+    int y = 0;
+    bool operator==(const CursorState& o) const { return handle == o.handle && x == o.x && y == o.y; }
+};
 
 struct DesktopCapture {
     ComPtr<IDXGIOutputDuplication> dupl;
@@ -46,11 +55,14 @@ struct DesktopCapture {
     ComPtr<ID3D11VideoProcessorEnumerator> vpEnum;
     ComPtr<ID3D11VideoProcessor> vp;
     ComPtr<ID3D11VideoProcessorInputView> inView;
+    ComPtr<ID3D11VideoProcessorInputView> rawView; // imleçsiz kare: doğrudan srcCopyTex
     RECT monRect{};
     UINT outputIndex = 0;
     uint32_t srcW = 0;
     uint32_t srcH = 0;
     bool hasFrame = false;
+    bool needImage = true; // yeni duplication: ilk kare her zaman kopyalanır
+    bool newImage = false; // srcCopyTex son dönüştürmeden beri değişti
 
     void ReleaseDupl() {
         dupl.Reset();
@@ -59,6 +71,7 @@ struct DesktopCapture {
     void ReleaseAll() {
         dupl.Reset();
         inView.Reset();
+        rawView.Reset();
         composeSurf1.Reset();
         composeTex.Reset();
         srcCopyTex.Reset();
@@ -100,6 +113,8 @@ struct DesktopCapture {
             return false;
         }
 
+        needImage = true;
+
         DXGI_OUTDUPL_DESC dd{};
         dupl->GetDesc(&dd);
         uint32_t newW = dd.ModeDesc.Width;
@@ -111,6 +126,7 @@ struct DesktopCapture {
 
         if (newW != srcW || newH != srcH || !vp || !inView || !srcCopyTex || !composeTex) {
             inView.Reset();
+            rawView.Reset();
             composeSurf1.Reset();
             composeTex.Reset();
             srcCopyTex.Reset();
@@ -174,6 +190,11 @@ struct DesktopCapture {
                 }
             }
 
+            // Oluşturulamazsa composeTex yolu kullanılmaya devam eder
+            if (FAILED(vdev->CreateVideoProcessorInputView(srcCopyTex.Get(), vpEnum.Get(), &ivd, rawView.Put()))) {
+                rawView.Reset();
+            }
+
             // Aspect-ratio preserving destination rect
             RECT srcRect{ 0, 0, static_cast<LONG>(srcW), static_cast<LONG>(srcH) };
             double scaleX = static_cast<double>(dstW) / static_cast<double>(srcW);
@@ -232,33 +253,55 @@ struct DesktopCapture {
                 return false;
             }
 
-            ComPtr<ID3D11Texture2D> frameTex;
-            if (SUCCEEDED(res->QueryInterface(__uuidof(ID3D11Texture2D), frameTex.PutVoid())) && frameTex) {
-                ctx->CopyResource(srcCopyTex.Get(), frameTex.Get());
-                hasFrame = true;
+            // LastPresentTime == 0: yalnızca imleç güncellemesi, masaüstü görüntüsü değişmedi
+            bool copied = false;
+            if (!hasFrame || needImage || fi.LastPresentTime.QuadPart != 0) {
+                ComPtr<ID3D11Texture2D> frameTex;
+                if (SUCCEEDED(res->QueryInterface(__uuidof(ID3D11Texture2D), frameTex.PutVoid())) && frameTex) {
+                    ctx->CopyResource(srcCopyTex.Get(), frameTex.Get());
+                    hasFrame = true;
+                    needImage = false;
+                    newImage = true;
+                    copied = true;
+                }
             }
             dupl->ReleaseFrame();
+            // Duplication güncellemeleri biriktirir: bu kare zaten en güncel görüntü
+            if (copied) break;
         }
         return true;
     }
 
-    void PrepareFrameWithCursor(ID3D11DeviceContext* ctx) {
-        if (!ctx || !srcCopyTex || !composeTex) return;
-        ctx->CopyResource(composeTex.Get(), srcCopyTex.Get());
-        if (!composeSurf1) return;
+    CursorState QueryCursor() const {
+        CursorState cs;
+        if (!composeSurf1) return cs;
 
         CURSORINFO ci{};
         ci.cbSize = sizeof(ci);
-        if (!GetCursorInfo(&ci) || !(ci.flags & CURSOR_SHOWING) || !ci.hCursor) return;
+        if (!GetCursorInfo(&ci) || !(ci.flags & CURSOR_SHOWING) || !ci.hCursor) return cs;
 
         int cx = ci.ptScreenPos.x - monRect.left;
         int cy = ci.ptScreenPos.y - monRect.top;
         if (cx < -64 || cy < -64 || cx > static_cast<int>(srcW) + 64 || cy > static_cast<int>(srcH) + 64) {
-            return;
+            return cs;
         }
+        cs.handle = ci.hCursor;
+        cs.x = cx;
+        cs.y = cy;
+        return cs;
+    }
 
+    // Video işlemciye verilecek giriş görünümünü döndürür
+    ID3D11VideoProcessorInputView* PrepareFrameWithCursor(ID3D11DeviceContext* ctx, const CursorState& cs) {
+        if (!ctx || !srcCopyTex || !composeTex) return inView.Get();
+        if (!cs.handle && rawView) return rawView.Get();
+        ctx->CopyResource(composeTex.Get(), srcCopyTex.Get());
+        if (!composeSurf1 || !cs.handle) return inView.Get();
+
+        int cx = cs.x;
+        int cy = cs.y;
         ICONINFO ii{};
-        if (GetIconInfo(ci.hCursor, &ii)) {
+        if (GetIconInfo(cs.handle, &ii)) {
             cx -= static_cast<int>(ii.xHotspot);
             cy -= static_cast<int>(ii.yHotspot);
             if (ii.hbmMask) DeleteObject(ii.hbmMask);
@@ -267,9 +310,10 @@ struct DesktopCapture {
 
         HDC hdc = nullptr;
         if (SUCCEEDED(composeSurf1->GetDC(FALSE, &hdc)) && hdc) {
-            DrawIconEx(hdc, cx, cy, ci.hCursor, 0, 0, 0, nullptr, DI_NORMAL | DI_DEFAULTSIZE);
+            DrawIconEx(hdc, cx, cy, cs.handle, 0, 0, 0, nullptr, DI_NORMAL | DI_DEFAULTSIZE);
             composeSurf1->ReleaseDC(nullptr);
         }
+        return inView.Get();
     }
 };
 
@@ -689,6 +733,8 @@ void VideoEngine::ThreadMain(int64_t masterStartQpc, uint32_t dstW, uint32_t dst
     int64_t fpsWindowStartQpc = GetQpcNow();
     int fpsWindowFrames = 0;
     double measuredFps = static_cast<double>(fps);
+    int lastNv12Idx = -1; // son geçerli NV12 karesi
+    CursorState lastCursor;
 
     while (!stop_.load()) {
         int64_t target100Ns = (frameIdx * 10000000LL) / fps;
@@ -715,6 +761,7 @@ void VideoEngine::ThreadMain(int64_t masterStartQpc, uint32_t dstW, uint32_t dst
                 lastRetryQpc = nowQpc;
                 if (cap.EnsureInitialized(dev.Get(), vdev.Get(), vctx.Get(), dstW, dstH, fps)) {
                     if (boundEnum != cap.vpEnum.Get()) {
+                        lastNv12Idx = -1;
                         for (int i = 0; i < kPoolSize; ++i) {
                             outViews[i].Reset();
                             D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ovd{};
@@ -739,6 +786,7 @@ void VideoEngine::ThreadMain(int64_t masterStartQpc, uint32_t dstW, uint32_t dst
                 lastRetryQpc = 0;
                 if (cap.EnsureInitialized(dev.Get(), vdev.Get(), vctx.Get(), dstW, dstH, fps)) {
                     if (boundEnum != cap.vpEnum.Get()) {
+                        lastNv12Idx = -1;
                         for (int i = 0; i < kPoolSize; ++i) {
                             outViews[i].Reset();
                             D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ovd{};
@@ -768,12 +816,25 @@ void VideoEngine::ThreadMain(int64_t masterStartQpc, uint32_t dstW, uint32_t dst
             continue;
         }
 
-        cap.PrepareFrameWithCursor(ctx.Get());
-
-        D3D11_VIDEO_PROCESSOR_STREAM stream{};
-        stream.Enable = TRUE;
-        stream.pInputSurface = cap.inView.Get();
-        vctx->VideoProcessorBlt(cap.vp.Get(), outViews[poolIdx].Get(), 0, 1, &stream);
+        const CursorState cursor = cap.QueryCursor();
+        if (lastNv12Idx >= 0 && !cap.newImage && cursor == lastCursor) {
+            // Ekran ve imleç aynı: yeniden birleştirme/renk dönüşümü yerine hazır NV12 kopyalanır
+            if (lastNv12Idx != poolIdx) {
+                ctx->CopyResource(nv12Tex[poolIdx].Get(), nv12Tex[lastNv12Idx].Get());
+            }
+            lastNv12Idx = poolIdx;
+        } else {
+            D3D11_VIDEO_PROCESSOR_STREAM stream{};
+            stream.Enable = TRUE;
+            stream.pInputSurface = cap.PrepareFrameWithCursor(ctx.Get(), cursor);
+            if (SUCCEEDED(vctx->VideoProcessorBlt(cap.vp.Get(), outViews[poolIdx].Get(), 0, 1, &stream))) {
+                lastNv12Idx = poolIdx;
+                lastCursor = cursor;
+                cap.newImage = false;
+            } else {
+                lastNv12Idx = -1;
+            }
+        }
 
         if (evGen) {
             bool gotNeedInput = false;

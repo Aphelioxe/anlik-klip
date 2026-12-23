@@ -1,5 +1,6 @@
 #include "clip_uploader.h"
 #include "clip_trimmer.h"
+#include "clip_library.h"
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -68,6 +69,7 @@ bool MultipartUploadFile(
     const std::string& extraFieldsPrefix,
     const char* fileFieldName,
     const std::wstring& filePath,
+    const std::wstring& publicPath, // only its file name is sent: the temp copy has a private name
     ULONGLONG fileSize,
     const std::function<void(int pct)>& onProgress,
     std::atomic<bool>& cancelFlag,
@@ -77,8 +79,8 @@ bool MultipartUploadFile(
     outStatus = 0;
     outBody.clear();
 
-    size_t slash = filePath.find_last_of(L"\\/");
-    std::wstring wfname = (slash != std::wstring::npos) ? filePath.substr(slash + 1) : L"klip.mp4";
+    size_t slash = publicPath.find_last_of(L"\\/");
+    std::wstring wfname = (slash != std::wstring::npos) ? publicPath.substr(slash + 1) : L"klip.mp4";
     std::string fnameUtf8 = WideToUtf8(wfname);
     for (char& ch : fnameUtf8) {
         if (ch == '"' || ch == '\r' || ch == '\n') ch = '_';
@@ -246,8 +248,14 @@ ClipUploadResult UploadClipToShareLink(
     {
         bool hasMulti = false;
         if (ProbeClipAudioTracks(filePath, hasMulti, nullptr) && hasMulti) {
-            tempFixed = filePath + L".upload.tmp.mp4";
-            if (CopyFileW(filePath.c_str(), tempFixed.c_str(), FALSE)) {
+            // Unpredictable name, and never follow or overwrite something that already exists.
+            LARGE_INTEGER qpc{};
+            QueryPerformanceCounter(&qpc);
+            wchar_t suffix[64] = {};
+            swprintf(suffix, 64, L".%lx-%llx.upload.tmp.mp4", GetCurrentProcessId(),
+                static_cast<unsigned long long>(qpc.QuadPart));
+            tempFixed = filePath + suffix;
+            if (CopyFileW(filePath.c_str(), tempFixed.c_str(), TRUE)) {
                 FixMp4AudioTrackFlags(tempFixed, 0);
                 uploadPath = tempFixed;
             } else {
@@ -269,9 +277,9 @@ ClipUploadResult UploadClipToShareLink(
         std::string body;
         std::wstring err;
         if (MultipartUploadFile(L"catbox.moe", L"/user/api.php", catPrefix, "fileToUpload",
-                uploadPath, fileSize, onProgress, cancelFlag, status, body, err)) {
+                uploadPath, filePath, fileSize, onProgress, cancelFlag, status, body, err)) {
             std::string url = TrimAscii(body);
-            if (status == 200 && url.rfind("https://", 0) == 0) {
+            if (status == 200 && IsSafeShareUrl(Utf8ToWide(url))) {
                 res.ok = true;
                 res.url = Utf8ToWide(url);
                 return res;
@@ -288,9 +296,9 @@ ClipUploadResult UploadClipToShareLink(
     std::string body;
     std::wstring err;
     if (MultipartUploadFile(L"upload.gofile.io", L"/uploadfile", "", "file",
-            uploadPath, fileSize, onProgress, cancelFlag, status, body, err)) {
+            uploadPath, filePath, fileSize, onProgress, cancelFlag, status, body, err)) {
         std::string dlPage = ExtractJsonStringField(body, "downloadPage");
-        if (status == 200 && !dlPage.empty()) {
+        if (status == 200 && IsSafeShareUrl(Utf8ToWide(dlPage))) {
             res.ok = true;
             res.url = Utf8ToWide(dlPage);
             return res;

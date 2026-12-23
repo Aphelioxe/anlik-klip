@@ -27,6 +27,7 @@ import androidx.appcompat.app.AppCompatActivity;
 
 import com.google.android.material.slider.RangeSlider;
 
+import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
@@ -115,8 +116,9 @@ public class PlayerActivity extends AppCompatActivity {
         txtTitle.setText(file);
         btnBack.setOnClickListener(v -> finish());
 
-        String streamUrl = ApiClient.buildClipStreamUrl(host, port, pin, file);
-        videoView.setVideoURI(Uri.parse(streamUrl));
+        String streamUrl = ApiClient.buildClipStreamUrl(host, port, file);
+        // The PIN goes in a header so it does not end up in URLs and system logs
+        videoView.setVideoURI(Uri.parse(streamUrl), Collections.singletonMap("X-Pin", pin));
         videoView.setOnPreparedListener(mp -> {
             activeMediaPlayer = mp;
             progressVideo.setVisibility(View.GONE);
@@ -129,6 +131,8 @@ public class PlayerActivity extends AppCompatActivity {
             updateTrimLabel();
             mp.start();
             btnPlayPause.setText("⏸");
+            // Re-prepare (after returning) must not stack a second loop.
+            mainHandler.removeCallbacks(progressRunnable);
             mainHandler.post(progressRunnable);
         });
         videoView.setOnCompletionListener(mp -> btnPlayPause.setText("▶"));
@@ -231,7 +235,7 @@ public class PlayerActivity extends AppCompatActivity {
             btnTrimSave.setText("Kırpılıyor...");
             executor.execute(() -> {
                 try {
-                    VideoTrimmer.trimUrlToGallery(this, streamUrl, pin, file, startMs, endMs);
+                    VideoTrimmer.trimUrlToGallery(this, streamUrl, pin, file, startMs, endMs, size);
                     runOnUiThread(() -> {
                         btnTrimSave.setEnabled(true);
                         btnTrimSave.setText("✂ Kırp & Galeriye Kaydet");
@@ -252,11 +256,12 @@ public class PlayerActivity extends AppCompatActivity {
             btnShare10Mb.setText("Hazırlanıyor...");
             executor.execute(() -> {
                 try {
-                    File sharedFile = DiscordCompressor.compressUrlTo10Mb(this, streamUrl, pin, file,
+                    File sharedFile = DiscordCompressor.compressUrlTo10Mb(this, streamUrl, pin, file, size,
                             msg -> runOnUiThread(() -> btnShare10Mb.setText(msg)));
                     Uri contentUri = FileProvider.getUriForFile(
                             this, getPackageName() + ".fileprovider", sharedFile);
                     runOnUiThread(() -> {
+                        if (isDestroyed()) return;
                         btnShare10Mb.setEnabled(true);
                         btnShare10Mb.setText("10 MB Paylaş");
                         Intent share = new Intent(Intent.ACTION_SEND);
@@ -267,6 +272,7 @@ public class PlayerActivity extends AppCompatActivity {
                     });
                 } catch (Exception e) {
                     runOnUiThread(() -> {
+                        if (isDestroyed()) return;
                         btnShare10Mb.setEnabled(true);
                         btnShare10Mb.setText("10 MB Paylaş");
                         Toast.makeText(this, "Sıkıştırma hatası: " + e.getMessage(), Toast.LENGTH_LONG).show();
@@ -328,6 +334,21 @@ public class PlayerActivity extends AppCompatActivity {
     private static String fmtMs(long ms) {
         long sec = Math.max(0, ms / 1000L);
         return String.format(Locale.US, "%02d:%02d", sec / 60, sec % 60);
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        if (durationMs > 0) {
+            mainHandler.removeCallbacks(progressRunnable);
+            mainHandler.post(progressRunnable);
+        }
+    }
+
+    @Override
+    protected void onStop() {
+        mainHandler.removeCallbacks(progressRunnable);
+        super.onStop();
     }
 
     @Override

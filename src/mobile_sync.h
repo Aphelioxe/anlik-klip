@@ -4,11 +4,14 @@
 #define NOMINMAX
 #include <windows.h>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <list>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 class MobileSyncServer {
@@ -32,7 +35,10 @@ public:
 private:
     void HttpAcceptLoop();
     void UdpDiscoveryLoop();
-    void HandleHttpClient(uintptr_t sockVal);
+    void ServeClient(uintptr_t sockVal, uint32_t peerIp);
+    void HandleHttpClient(uintptr_t sockVal, uint32_t peerIp);
+    void ResetAuthState();
+    int CheckPin(uint32_t peerIp, const std::string& gotPin, const std::wstring& expectedPin); // 0, 401 or 429
 
     bool ExtractJpegThumb(const std::wstring& fullPath, std::vector<uint8_t>& outJpeg);
 
@@ -51,6 +57,26 @@ private:
     std::thread httpThread_;
     std::thread udpThread_;
 
+    struct PeerAuth {
+        int failures = 0;
+        ULONGLONG lockedUntil = 0;
+        bool paired = false;
+        std::string lastBadPin;
+    };
+    std::mutex authMutex_;
+    std::unordered_map<uint32_t, PeerAuth> peers_;
+    int globalFailures_ = 0;
+    ULONGLONG globalWindowStart_ = 0;
+
+    std::mutex clientsMutex_;
+    std::condition_variable clientsCv_;
+    std::vector<std::pair<uintptr_t, uint32_t>> clients_; // socket, peer IPv4
+
     std::mutex thumbMutex_;
-    std::unordered_map<std::wstring, std::vector<uint8_t>> thumbCache_;
+    // LRU: en son kullanılan başta. Anahtar: yol + boyut + yazılma zamanı.
+    using ThumbEntry = std::pair<std::wstring, std::vector<uint8_t>>;
+    std::list<ThumbEntry> thumbLru_;
+    std::unordered_map<std::wstring, std::list<ThumbEntry>::iterator> thumbCache_;
+
+    bool LookupThumb(const std::wstring& key, std::vector<uint8_t>& outJpeg);
 };

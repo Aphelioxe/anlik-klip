@@ -28,11 +28,15 @@ bool SetClipFavorite(const std::wstring& favPath, const std::wstring& fileName, 
 void UpdateFavoriteOnRename(const std::wstring& favPath, const std::wstring& oldFileName, const std::wstring& newFileName);
 
 std::wstring GetClipLinksFilePath();
+// https:// link on a known upload host, safe to open or copy.
+bool IsSafeShareUrl(const std::wstring& url);
 std::unordered_map<std::wstring, std::wstring> LoadClipLinks(const std::wstring& linksPath);
 bool SetClipShareLink(const std::wstring& linksPath, const std::wstring& fileName, const std::wstring& url);
 void UpdateClipLinkOnRename(const std::wstring& linksPath, const std::wstring& oldFileName, const std::wstring& newFileName);
 
 std::vector<ClipItem> ScanClipsFolder(const std::wstring& dir, const std::wstring& favPath = L"");
+// Yalnızca sayar (ScanClipsFolder ile aynı süzgeçler); metadata okumaz.
+size_t CountClips(const std::wstring& dir);
 void ClearClipMetadataCache();
 void InvalidateClipMetadata(const std::wstring& path);
 HBITMAP DecodeClipThumbnail(const std::wstring& filePath, int targetW, int targetH,

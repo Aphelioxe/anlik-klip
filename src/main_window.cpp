@@ -1,4 +1,5 @@
 #include "ui_gfx.h"
+#include "shell_launch.h"
 #include "main_window.h"
 #include "clip_trimmer.h"
 #include "clip_uploader.h"
@@ -154,7 +155,7 @@ constexpr ResPreset kResPresets[] = {
 constexpr int kBitrates[] = { 4000, 6000, 8000, 10000, 12000, 15000 };
 
 void ApplyDarkTitleBarAndControls(HWND hwnd) {
-    if (HMODULE dwm = LoadLibraryW(L"dwmapi.dll")) {
+    if (HMODULE dwm = LoadLibraryExW(L"dwmapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)) {
         using PFN_DwmSet = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
         if (auto pfn = reinterpret_cast<PFN_DwmSet>(GetProcAddress(dwm, "DwmSetWindowAttribute"))) {
             BOOL dark = TRUE;
@@ -162,7 +163,7 @@ void ApplyDarkTitleBarAndControls(HWND hwnd) {
         }
         FreeLibrary(dwm);
     }
-    if (HMODULE uxt = LoadLibraryW(L"uxtheme.dll")) {
+    if (HMODULE uxt = LoadLibraryExW(L"uxtheme.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)) {
         using PFN_SetPref = int(WINAPI*)(int);
         if (auto pref = reinterpret_cast<PFN_SetPref>(GetProcAddress(uxt, MAKEINTRESOURCEA(135)))) {
             pref(2);
@@ -172,7 +173,7 @@ void ApplyDarkTitleBarAndControls(HWND hwnd) {
 }
 
 void ClearControlTheme(HWND ctrl) {
-    if (HMODULE uxt = LoadLibraryW(L"uxtheme.dll")) {
+    if (HMODULE uxt = LoadLibraryExW(L"uxtheme.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)) {
         using PFN_SetTheme = HRESULT(WINAPI*)(HWND, LPCWSTR, LPCWSTR);
         if (auto st = reinterpret_cast<PFN_SetTheme>(GetProcAddress(uxt, "SetWindowTheme"))) {
             st(ctrl, L"", L"");
@@ -371,6 +372,7 @@ MainWindow::MainWindow(HINSTANCE hInst, RecorderApp& app, HotkeyEngine& hotkeys,
     : hInst_(hInst), app_(app), hotkeys_(hotkeys), cb_(std::move(cb)) {}
 
 MainWindow::~MainWindow() {
+    FlushPendingSettings();
     updater_.Stop();
     StopTrimWorker();
     StopUploadWorker();
@@ -479,6 +481,17 @@ bool MainWindow::Create(int initialTab) {
 
 void MainWindow::FreeBackbuffer() {
     FreeStudioCache();
+    ForgetCardThumbs();
+    if (bgDc_) {
+        if (bgOld_) SelectObject(bgDc_, bgOld_);
+        DeleteDC(bgDc_);
+        bgDc_ = nullptr;
+        bgOld_ = nullptr;
+    }
+    if (bgBmp_) {
+        DeleteObject(bgBmp_);
+        bgBmp_ = nullptr;
+    }
     if (memDc_) {
         if (memOldBmp_) SelectObject(memDc_, memOldBmp_);
         if (memBmp_) DeleteObject(memBmp_);
@@ -911,7 +924,47 @@ void MainWindow::ReadSettingsControls(AppConfig& out) {
     out.mobileSyncEnabled = (SendMessageW(chkMobileSync_, BM_GETCHECK, 0, 0) == BST_CHECKED);
 }
 
+void MainWindow::ForgetCardThumbs() {
+    for (auto& kv : cardThumbs_) delete kv.second.cached;
+    cardThumbs_.clear();
+}
+
+void MainWindow::ForgetThumbnail(const std::wstring& path) {
+    {
+        std::lock_guard<std::mutex> lk(thumbMtx_);
+        thumbPending_.erase(path);
+    }
+    auto it = thumbBmps_.find(path);
+    if (it != thumbBmps_.end()) {
+        if (it->second) DeleteObject(it->second);
+        thumbBmps_.erase(it);
+    }
+    ForgetCardThumbs();
+}
+
+void MainWindow::ApplySliderSettings() {
+    if (hwnd_) KillTimer(hwnd_, TIMER_CFG_APPLY_ID);
+    cfgApplyPending_ = false;
+    AppConfig cfg = app_.Config();
+    const int gv = static_cast<int>(SendMessageW(trkGameVol_, TBM_GETPOS, 0, 0));
+    const int mv = static_cast<int>(SendMessageW(trkMicVol_, TBM_GETPOS, 0, 0));
+    const int gdb = static_cast<int>(SendMessageW(trkMicGate_, TBM_GETPOS, 0, 0));
+    const int sv = trkSoundVol_ ? static_cast<int>(SendMessageW(trkSoundVol_, TBM_GETPOS, 0, 0)) : cfg.soundVolumePct;
+    if (cfg.gameVolumePct == gv && cfg.micVolumePct == mv && cfg.micGateThresholdDb == gdb && cfg.soundVolumePct == sv) return;
+    cfg.gameVolumePct = gv;
+    cfg.micVolumePct = mv;
+    cfg.micGateThresholdDb = gdb;
+    cfg.soundVolumePct = sv;
+    if (cb_.onConfigApplied) cb_.onConfigApplied(cfg);
+}
+
+void MainWindow::FlushPendingSettings() {
+    // Destroyed sliders would read as 0 and overwrite the saved volumes
+    if (cfgApplyPending_ && IsWindow(trkGameVol_)) ApplySliderSettings();
+}
+
 void MainWindow::ClearThumbnails() {
+    ForgetCardThumbs();
     for (auto& kv : thumbBmps_) {
         if (kv.second) DeleteObject(kv.second);
     }
@@ -919,17 +972,34 @@ void MainWindow::ClearThumbnails() {
 }
 
 void MainWindow::StopThumbnailWorker() {
-    thumbStop_.store(true);
-    ++thumbGen_;
+    {
+        std::lock_guard<std::mutex> lk(thumbMtx_);
+        thumbQuit_ = true;
+        thumbQueue_.clear();
+    }
+    thumbCv_.notify_all();
     if (thumbThread_.joinable()) thumbThread_.join();
+    // Results still in the message queue own a bitmap
+    MSG msg{};
+    while (hwnd_ && PeekMessageW(&msg, hwnd_, WM_MW_THUMB_READY, WM_MW_THUMB_READY, PM_REMOVE)) {
+        // WM_QUIT ignores the message filter: put it back
+        if (msg.message == WM_QUIT) {
+            PostQuitMessage(static_cast<int>(msg.wParam));
+            break;
+        }
+        auto* tm = reinterpret_cast<ThumbMsg*>(msg.lParam);
+        if (tm) {
+            if (tm->hBmp) DeleteObject(tm->hBmp);
+            delete tm;
+        }
+    }
+    thumbPending_.clear();
+    thumbQuit_ = false;
 }
 
 void MainWindow::StartThumbnailWorker() {
-    StopThumbnailWorker();
-    if (filteredIndices_.empty() || !hwnd_) return;
+    if (!hwnd_) return;
 
-    thumbStop_.store(false);
-    const uint64_t gen = ++thumbGen_;
     std::vector<std::wstring> paths;
     const size_t limit = std::min<size_t>(filteredIndices_.size(), 32);
     for (size_t vi = 0; vi < limit; ++vi) {
@@ -938,29 +1008,52 @@ void MainWindow::StartThumbnailWorker() {
             paths.push_back(c.filePath);
         }
     }
-    if (paths.empty()) return;
+    // Replace the queue only; the decode in progress keeps running
+    bool work = false;
+    {
+        std::lock_guard<std::mutex> lk(thumbMtx_);
+        thumbQueue_.clear();
+        for (auto& p : paths) {
+            if (thumbPending_.find(p) == thumbPending_.end()) thumbQueue_.push_back(std::move(p));
+        }
+        work = !thumbQueue_.empty();
+    }
+    if (!work) return;
+    thumbCv_.notify_one();
+    if (thumbThread_.joinable()) return;
 
     const int tw = S(298);
     const int th = S(168);
     HWND target = hwnd_;
 
-    thumbThread_ = std::thread([this, gen, paths = std::move(paths), tw, th, target]() {
+    thumbThread_ = std::thread([this, tw, th, target]() {
         ComScope com(COINIT_MULTITHREADED);
-        for (const auto& p : paths) {
-            if (thumbStop_.load() || thumbGen_.load() != gen) break;
+        std::unique_lock<std::mutex> lk(thumbMtx_);
+        for (;;) {
+            thumbCv_.wait(lk, [this]() { return thumbQuit_ || !thumbQueue_.empty(); });
+            if (thumbQuit_) break;
+            const std::wstring p = std::move(thumbQueue_.front());
+            thumbQueue_.pop_front();
+            const uint64_t ticket = ++thumbTicket_;
+            thumbPending_[p] = ticket;
+            lk.unlock();
+
             double dur = 0.0;
             uint32_t w = 0, h = 0;
             HBITMAP bmp = DecodeClipThumbnail(p, tw, th, &dur, &w, &h);
-            if (thumbStop_.load() || thumbGen_.load() != gen) {
-                if (bmp) DeleteObject(bmp);
-                break;
+
+            lk.lock();
+            auto it = thumbPending_.find(p);
+            const bool current = it != thumbPending_.end() && it->second == ticket;
+            bool posted = false;
+            if (bmp && current && !thumbQuit_) {
+                auto* m = new ThumbMsg{ ticket, p, bmp, dur, w, h };
+                posted = PostMessageW(target, WM_MW_THUMB_READY, 0, reinterpret_cast<LPARAM>(m)) != FALSE;
+                if (!posted) delete m;
             }
-            if (bmp) {
-                auto* m = new ThumbMsg{ gen, p, bmp, dur, w, h };
-                if (!PostMessageW(target, WM_MW_THUMB_READY, 0, reinterpret_cast<LPARAM>(m))) {
-                    DeleteObject(bmp);
-                    delete m;
-                }
+            if (!posted) {
+                if (bmp) DeleteObject(bmp);
+                if (current) thumbPending_.erase(p);
             }
         }
     });
@@ -1385,13 +1478,22 @@ void MainWindow::RequestHoverScrub(double sec) {
             }
             if (vIdx == DWORD(-1) || vw == 0 || vh == 0) { sr->Release(); return; }
             sr->SetStreamSelection(vIdx, TRUE);
+            bool rgbOk = false;
             IMFMediaType* rgb = nullptr;
             if (SUCCEEDED(MFCreateMediaType(&rgb)) && rgb) {
                 rgb->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
                 rgb->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
-                sr->SetCurrentMediaType(vIdx, nullptr, rgb);
+                rgbOk = SUCCEEDED(sr->SetCurrentMediaType(vIdx, nullptr, rgb));
                 rgb->Release();
             }
+            // Without RGB32 output the samples are not pixels: indexing them would over-read.
+            vw = vh = 0;
+            IMFMediaType* cur = nullptr;
+            if (rgbOk && SUCCEEDED(sr->GetCurrentMediaType(vIdx, &cur)) && cur) {
+                MFGetAttributeSize(cur, MF_MT_FRAME_SIZE, &vw, &vh);
+                cur->Release();
+            }
+            if (vw == 0 || vh == 0 || vw > 8192 || vh > 8192) { sr->Release(); return; }
 
             while (!hoverScrubStop_.load()) {
                 double reqSec = -1.0;
@@ -1418,7 +1520,7 @@ void MainWindow::RequestHoverScrub(double sec) {
                     IMFMediaBuffer* buf = nullptr;
                     if (SUCCEEDED(smp->ConvertToContiguousBuffer(&buf)) && buf) {
                         BYTE* p = nullptr; DWORD len = 0;
-                        if (SUCCEEDED(buf->Lock(&p, nullptr, &len)) && len >= vw * vh * 4) {
+                        if (SUCCEEDED(buf->Lock(&p, nullptr, &len)) && len >= static_cast<uint64_t>(vw) * vh * 4) {
                             const int tw = 160, th = 90;
                             BITMAPINFO bmi{};
                             bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -1526,10 +1628,8 @@ void MainWindow::OpenSelectedShareLink() {
     if (selectedIdx_ < 0 || selectedIdx_ >= static_cast<int>(filteredIndices_.size())) return;
     const std::wstring& url = clips_[filteredIndices_[static_cast<size_t>(selectedIdx_)]].shareUrl;
     if (url.empty()) return;
-    HINSTANCE res = ShellExecuteW(nullptr, L"open", L"chrome.exe", url.c_str(), nullptr, SW_SHOWNORMAL);
-    if (reinterpret_cast<INT_PTR>(res) <= 32) {
-        ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-    }
+    if (!IsSafeShareUrl(url)) return;
+    LaunchForUser(url);
 }
 
 void MainWindow::TogglePlayerFullscreen() {
@@ -1887,7 +1987,14 @@ void MainWindow::UpdatePlayerMetrics() {
     if (SUCCEEDED(player_->GetState(&st))) {
         playerPlaying_ = (st == MFP_MEDIAPLAYER_STATE_PLAYING);
     }
-    if (hwnd_) {
+    // Repaint only when something shown here changed ("copied" label also expires)
+    const bool copyFeedback = GetTickCount64() < copyFeedbackUntilMs_;
+    const bool changed = playerPosSec_ != paintedPosSec_ || playerPlaying_ != paintedPlaying_ ||
+                         copyFeedback != paintedCopyFeedback_;
+    paintedPosSec_ = playerPosSec_;
+    paintedPlaying_ = playerPlaying_;
+    paintedCopyFeedback_ = copyFeedback;
+    if (hwnd_ && changed) {
         RECT cli{}; GetClientRect(hwnd_, &cli);
         RECT ctrlRc = playerFullscreen_
             ? RECT{ 0, std::max<LONG>(0, cli.bottom - S(72)), cli.right, cli.bottom }
@@ -2130,14 +2237,14 @@ void MainWindow::PlaySelected() {
 void MainWindow::PlayExternalSelected() {
     if (selectedIdx_ < 0 || selectedIdx_ >= static_cast<int>(filteredIndices_.size())) return;
     const auto& c = clips_[filteredIndices_[static_cast<size_t>(selectedIdx_)]];
-    ShellExecuteW(nullptr, L"open", c.filePath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    LaunchForUser(c.filePath);
 }
 
 void MainWindow::RevealSelected() {
     if (selectedIdx_ < 0 || selectedIdx_ >= static_cast<int>(filteredIndices_.size())) return;
     const auto& c = clips_[filteredIndices_[static_cast<size_t>(selectedIdx_)]];
     std::wstring param = L"/select,\"" + c.filePath + L"\"";
-    ShellExecuteW(nullptr, L"open", L"explorer.exe", param.c_str(), nullptr, SW_SHOWNORMAL);
+    LaunchForUser(ExplorerExePath(), param);
 }
 
 void MainWindow::RenameSelected() {
@@ -2163,6 +2270,7 @@ void MainWindow::RenameSelected() {
         if (it != thumbBmps_.end()) {
             thumbBmps_[newPath] = it->second;
             thumbBmps_.erase(it);
+            ForgetCardThumbs();
         }
         SetFooterMessage(L"Klip adı güncellendi.");
         RefreshClips(newPath);
@@ -2186,11 +2294,7 @@ void MainWindow::DeleteSelected() {
         SetClipFavorite(GetFavoritesFilePath(), c.fileName, false);
         SetClipShareLink(GetClipLinksFilePath(), c.fileName, L"");
         InvalidateClipMetadata(c.filePath);
-        auto it = thumbBmps_.find(c.filePath);
-        if (it != thumbBmps_.end()) {
-            if (it->second) DeleteObject(it->second);
-            thumbBmps_.erase(it);
-        }
+        ForgetThumbnail(c.filePath);
         SetFooterMessage(L"Klip çöp kutusuna gönderildi.");
         RefreshClips();
     }
@@ -2218,7 +2322,10 @@ void MainWindow::PickOutputFolder() {
 
 void MainWindow::OpenFolder(const std::wstring& path) {
     EnsureDirectoryExists(path);
-    ShellExecuteW(nullptr, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    // The path comes from settings.ini: only ever open a directory, never run a file.
+    const DWORD attrs = GetFileAttributesW(path.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY)) return;
+    LaunchForUser(path);
 }
 
 void MainWindow::SetFooterMessage(const std::wstring& msg) {
@@ -2228,7 +2335,7 @@ void MainWindow::SetFooterMessage(const std::wstring& msg) {
     if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
-void MainWindow::PaintWindow(HDC targetDc) {
+void MainWindow::PaintWindow(HDC targetDc, const RECT& dirty) {
     RECT client{};
     GetClientRect(hwnd_, &client);
     const int cw = client.right - client.left;
@@ -2254,18 +2361,28 @@ void MainWindow::PaintWindow(HDC targetDc) {
     }
     HDC memDc = memDc_;
 
-    if (activeTab_ == 1 && studioOpen_) {
-        PaintStudio(memDc, cw, ch);
-    } else {
-        Gdiplus::Graphics g(memDc);
-        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-        g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
-        g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+    // Static backdrop, rendered once per back buffer size (fullscreen overpaints everything)
+    if (!(activeTab_ == 1 && studioOpen_) && !playerFullscreen_ && !bgDc_) {
+        bgDc_ = CreateCompatibleDC(targetDc);
+        BITMAPINFO bmi{};
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = cw;
+        bmi.bmiHeader.biHeight = -ch;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+        void* bgBits = nullptr;
+        bgBmp_ = CreateDIBSection(targetDc, &bmi, DIB_RGB_COLORS, &bgBits, nullptr, 0);
+        if (!bgBmp_) bgBmp_ = CreateCompatibleBitmap(targetDc, cw, ch);
+        bgOld_ = SelectObject(bgDc_, bgBmp_);
 
+        Gdiplus::Graphics g(bgDc_);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
         g.Clear(Gc(9, 12, 19));
 
         // Ambient radial/gradient glow orbs (vibrant modern backdrop)
-        if (!playerFullscreen_) {
+        {
             {
                 Gdiplus::GraphicsPath gp;
                 gp.AddEllipse(S(180), -S(120), S(520), S(420));
@@ -2297,6 +2414,22 @@ void MainWindow::PaintWindow(HDC targetDc) {
         }
         Gdiplus::Pen sepPen(Gc(42, 54, 80), 1.0f);
         g.DrawLine(&sepPen, S(220), 0, S(220), ch);
+    }
+
+    if (activeTab_ == 1 && studioOpen_) {
+        PaintStudio(memDc, cw, ch);
+    } else {
+        // Draw only the invalid region; an HDC clip survives g.ResetClip()
+        const int savedDc = SaveDC(memDc);
+        IntersectClipRect(memDc, dirty.left, dirty.top, dirty.right, dirty.bottom);
+        if (!playerFullscreen_) BitBlt(memDc, 0, 0, cw, ch, bgDc_, 0, 0, SRCCOPY);
+        {
+        Gdiplus::Graphics g(memDc);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
+        g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+
+        if (playerFullscreen_) g.Clear(Gc(9, 12, 19));
 
         Gdiplus::FontFamily ff(L"Segoe UI");
         Gdiplus::Font fTitle(&ff, 14.5f, Gdiplus::FontStyleBold, Gdiplus::UnitPoint);
@@ -2986,14 +3119,29 @@ void MainWindow::PaintWindow(HDC targetDc) {
                     int tx = cx + S(7), ty = cy + S(7), tw = std::max(S(140), cardW - S(14)), th = (tw * 9) / 16;
                     auto it = thumbBmps_.find(c.filePath);
                     if (it != thumbBmps_.end() && it->second) {
-                        Gdiplus::GraphicsState saved = g.Save();
-                        Gdiplus::GraphicsPath thumbClip;
-                        AddRoundedRect(thumbClip, (float)tx, (float)ty, (float)tw, (float)th, (float)S(8));
-                        g.SetClip(&thumbClip, Gdiplus::CombineModeIntersect);
-
-                        Gdiplus::Bitmap bm(it->second, nullptr);
-                        g.DrawImage(&bm, tx, ty, tw, th);
-                        g.Restore(saved);
+                        if (g.IsVisible(Gdiplus::Rect(tx, ty, tw, th))) {
+                            if (cardThumbs_.size() >= 64) ForgetCardThumbs();
+                            CardThumb& ct = cardThumbs_[c.filePath];
+                            if (!ct.cached || ct.src != it->second || ct.w != tw || ct.h != th) {
+                                delete ct.cached;
+                                Gdiplus::Bitmap scaled(tw, th, PixelFormat32bppPARGB);
+                                {
+                                    Gdiplus::Graphics sg(&scaled);
+                                    sg.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+                                    sg.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+                                    Gdiplus::GraphicsPath thumbClip;
+                                    AddRoundedRect(thumbClip, 0.0f, 0.0f, (float)tw, (float)th, (float)S(8));
+                                    sg.SetClip(&thumbClip, Gdiplus::CombineModeIntersect);
+                                    Gdiplus::Bitmap bm(it->second, nullptr);
+                                    sg.DrawImage(&bm, 0, 0, tw, th);
+                                }
+                                ct.cached = new Gdiplus::CachedBitmap(&scaled, &g);
+                                ct.src = it->second;
+                                ct.w = tw;
+                                ct.h = th;
+                            }
+                            g.DrawCachedBitmap(ct.cached, tx, ty);
+                        }
                     } else {
                         FillRoundRect(g, (float)tx, (float)ty, (float)tw, (float)th, (float)S(8), Gc(15, 19, 27));
                         g.DrawString(L"Önizleme hazırlanıyor...", -1, &fSmall,
@@ -3325,6 +3473,8 @@ void MainWindow::PaintWindow(HDC targetDc) {
             g.ResetTransform();
             g.ResetClip();
         }
+        }
+        RestoreDC(memDc, savedDc);
     }
 
     BitBlt(targetDc, 0, 0, cw, ch, memDc, 0, 0, SRCCOPY);
@@ -3366,6 +3516,14 @@ LRESULT MainWindow::OnMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_SIZE:
             studioLayerValid_ = false;
             studioPlayheadFastTick_ = false;
+            // No animation timer while minimized
+            if (wParam == SIZE_MINIMIZED) {
+                KillTimer(hwnd_, TIMER_UI_ANIM_ID);
+                uiAnimSuspended_ = true;
+            } else if (uiAnimSuspended_) {
+                uiAnimSuspended_ = false;
+                SetTimer(hwnd_, TIMER_UI_ANIM_ID, 10, nullptr);
+            }
             if (wParam != SIZE_MINIMIZED) {
                 UpdateLayoutForSize(LOWORD(lParam), HIWORD(lParam));
                 if (studioOpen_) SyncStudioFxOverlay();
@@ -3378,14 +3536,16 @@ LRESULT MainWindow::OnMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_PAINT: {
             PAINTSTRUCT ps{};
             HDC hdc = BeginPaint(hwnd_, &ps);
-            PaintWindow(hdc);
+            PaintWindow(hdc, ps.rcPaint);
             EndPaint(hwnd_, &ps);
             studioPlayheadFastTick_ = false;
             return 0;
         }
 
         case WM_TIMER:
-            if (wParam == TIMER_PLAYER_ID) {
+            if (wParam == TIMER_CFG_APPLY_ID) {
+                FlushPendingSettings();
+            } else if (wParam == TIMER_PLAYER_ID) {
                 if (studioOpen_) UpdateStudioMetrics();
                 else UpdatePlayerMetrics();
             } else if (wParam == TIMER_GAME_TIME_ID && activeTab_ == 3) {
@@ -3431,7 +3591,8 @@ LRESULT MainWindow::OnMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (!fastTick) {
                     if (hwnd_) SetTimer(hwnd_, TIMER_UI_ANIM_ID, 48, nullptr);
                     animPhase_ += 0.16;
-                    if (hwnd_ && !playerFullscreen_ && !studioOpen_ && !(playerOpen_ && playerPlaying_)) {
+                    if (hwnd_ && !playerFullscreen_ && !studioOpen_ && !(playerOpen_ && playerPlaying_) &&
+                        app_.IsRunning() && !IsIconic(hwnd_) && IsWindowVisible(hwnd_)) {
                         RECT sidePulseRc{ S(14), S(68), S(208), S(104) };
                         InvalidateRect(hwnd_, &sidePulseRc, FALSE);
                     }
@@ -3461,11 +3622,7 @@ LRESULT MainWindow::OnMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                             SetClipFavorite(GetFavoritesFilePath(), fname, true);
                         }
                         InvalidateClipMetadata(tm->origPath);
-                        auto it = thumbBmps_.find(tm->origPath);
-                        if (it != thumbBmps_.end()) {
-                            if (it->second) DeleteObject(it->second);
-                            thumbBmps_.erase(it);
-                        }
+                        ForgetThumbnail(tm->origPath);
                         trimMode_ = false;
                         RefreshClips(tm->origPath);
                         if (selectedIdx_ >= 0) OpenEmbeddedPlayer(selectedIdx_);
@@ -4555,9 +4712,27 @@ LRESULT MainWindow::OnMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_MW_THUMB_READY: {
             auto* tm = reinterpret_cast<ThumbMsg*>(lParam);
             if (tm) {
-                if (tm->gen == thumbGen_.load()) {
+                bool wanted = false;
+                {
+                    std::lock_guard<std::mutex> lk(thumbMtx_);
+                    auto p = thumbPending_.find(tm->path);
+                    if (p != thumbPending_.end() && p->second == tm->gen) {
+                        thumbPending_.erase(p);
+                        wanted = true;
+                    }
+                }
+                if (wanted) {
+                    wanted = false;
+                    for (const auto& c : clips_) {
+                        if (c.filePath == tm->path) { wanted = true; break; }
+                    }
+                }
+                if (wanted) {
                     auto it = thumbBmps_.find(tm->path);
-                    if (it != thumbBmps_.end() && it->second) DeleteObject(it->second);
+                    if (it != thumbBmps_.end() && it->second) {
+                        DeleteObject(it->second);
+                        ForgetCardThumbs();
+                    }
                     thumbBmps_[tm->path] = tm->hBmp;
                     for (auto& c : clips_) {
                         if (c.filePath == tm->path) {
@@ -4636,12 +4811,13 @@ LRESULT MainWindow::OnMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 swprintf(buf, 16, L"%%%d", mv); SetWindowTextW(lblMicVol_, buf);
                 swprintf(buf, 16, L"%d dB", gdb); SetWindowTextW(lblMicGate_, buf);
                 if (lblSoundVol_) { swprintf(buf, 16, L"%%%d", sv); SetWindowTextW(lblSoundVol_, buf); }
-                AppConfig cfg = app_.Config();
-                cfg.gameVolumePct = gv;
-                cfg.micVolumePct = mv;
-                cfg.micGateThresholdDb = gdb;
-                cfg.soundVolumePct = sv;
-                if (cb_.onConfigApplied) cb_.onConfigApplied(cfg);
+                // Apply once the drag pauses or ends, not on every tick
+                if (LOWORD(wParam) == TB_THUMBTRACK) {
+                    cfgApplyPending_ = true;
+                    SetTimer(hwnd_, TIMER_CFG_APPLY_ID, 150, nullptr);
+                } else {
+                    ApplySliderSettings();
+                }
                 InvalidateRect(src, nullptr, FALSE);
             }
             return 0;
@@ -4795,6 +4971,7 @@ LRESULT MainWindow::OnMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
 
         case WM_CLOSE:
+            FlushPendingSettings();
             captureHotkeyMode_ = 0;
             hotkeys_.SetPaused(false);
             CloseStudio();

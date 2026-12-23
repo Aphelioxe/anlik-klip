@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The preferences file holds the PC address and PIN: keep it out of backups and device transfer -->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="sharedpref" path="anlikklip_prefs.xml" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="sharedpref" path="anlikklip_prefs.xml" />
+    </device-transfer>
+</data-extraction-rules>

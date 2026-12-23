@@ -34,6 +34,10 @@ $outExe = Join-Path $root "AnlikKlip.exe"
 $args = @(
     "-std=c++17",
     "-O2",
+    "-ffunction-sections",
+    "-fdata-sections",
+    "-Wl,--gc-sections",
+    "-s",
     "-Wall",
     "-Wextra",
     "-DUNICODE",
@@ -69,8 +73,19 @@ $args = @(
     "-lpsapi",
     "-lws2_32",
     "-liphlpapi",
-    "-lwinhttp"
+    "-lwinhttp",
+    "-lbcrypt"
 )
+
+# DLL hijack korumasi: exe'nin kendi import'lari yalnizca System32'den yuklensin (LOAD_LIBRARY_SEARCH_SYSTEM32).
+$lld = Join-Path $llvmBin "ld.lld.exe"
+$lldHelp = ""
+if (Test-Path $lld) { $lldHelp = & $lld -m i386pep --help | Out-String }
+if ($lldHelp -match "dependent-load-flag") {
+    $args += "-Wl,--dependent-load-flag=0x800"
+} else {
+    Write-Warning "Linker --dependent-load-flag desteklemiyor: DLL arama korumasi eksik kalir. llvm-mingw'i guncelleyin."
+}
 
 & $clang @args
 if ($LASTEXITCODE -ne 0) {
