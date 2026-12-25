@@ -80,7 +80,7 @@ bool FlushPcmChunks(IMFSinkWriter* sw, DWORD audioStream, std::vector<int16_t>& 
     return true;
 }
 
-bool AddAacOutputStream(IMFSinkWriter* sw, DWORD& outStreamIdx) {
+bool AddAacOutputStream(IMFSinkWriter* sw, DWORD& outStreamIdx, UINT32 avgBytesPerSec = 24000) {
     ComPtr<IMFMediaType> outA;
     MFCreateMediaType(outA.Put());
     outA->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
@@ -88,8 +88,15 @@ bool AddAacOutputStream(IMFSinkWriter* sw, DWORD& outStreamIdx) {
     outA->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
     outA->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, 48000);
     outA->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, 2);
-    outA->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 24000);
-    if (FAILED(sw->AddStream(outA.Get(), &outStreamIdx))) return false;
+    outA->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, avgBytesPerSec);
+    if (FAILED(sw->AddStream(outA.Get(), &outStreamIdx))) {
+        if (avgBytesPerSec != 24000) {
+            outA->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 24000);
+            if (FAILED(sw->AddStream(outA.Get(), &outStreamIdx))) return false;
+        } else {
+            return false;
+        }
+    }
 
     ComPtr<IMFMediaType> inA;
     MFCreateMediaType(inA.Put());
@@ -1127,6 +1134,7 @@ struct EditEncodeParams {
     UINT32 outFpsN = 60;
     UINT32 outFpsD = 1;
     UINT32 outBr = 6000000;
+    UINT32 audioAvgBytesPerSec = 24000;
     UINT32 yuvMatrix = MFVideoTransferMatrix_BT709;
     UINT32 primaries = MFVideoPrimaries_BT709;
     UINT32 transFunc = MFVideoTransFunc_709;
@@ -1539,7 +1547,7 @@ bool RunEditMp4ClipAttempt(const EditEncodeParams& ep, std::atomic<bool>* cancel
 
     // Always emit a single clean Mix AAC stream on re-encoded outputs so Discord, browsers, and WMP play full audio reliably
     DWORD aOutMix = 0, aOutGame = 0, aOutMic = 0;
-    bool hasOutMix = ep.anyAudio && AddAacOutputStream(sw.Get(), aOutMix);
+    bool hasOutMix = ep.anyAudio && AddAacOutputStream(sw.Get(), aOutMix, ep.audioAvgBytesPerSec);
     bool hasOutGame = false;
     bool hasOutMic = false;
 
@@ -1553,7 +1561,8 @@ bool RunEditMp4ClipAttempt(const EditEncodeParams& ep, std::atomic<bool>* cancel
             encCodec->SetValue(&CODECAPI_AVEncCommonRateControlMode, &v);
             v.ulVal = ep.outBr;
             encCodec->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v);
-            v.ulVal = std::max<uint32_t>(1u, outFpsN / outFpsD);
+            const UINT32 gopSec = (spec.targetSizeMb > 0) ? 2u : 1u;
+            v.ulVal = std::max<uint32_t>(1u, (outFpsN / std::max<uint32_t>(1u, outFpsD)) * gopSec);
             encCodec->SetValue(&CODECAPI_AVEncMPVGOPSize, &v);
             v.ulVal = 0;
             encCodec->SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &v);
@@ -2960,18 +2969,51 @@ static bool EditMp4ClipImpl(const ClipEditSpec& spec, std::string& outError,
         }
     }
 
-    // Fast lossless passthrough trim (<0.3s, minimal RAM) when only start/end changed
-    if (!isMontage && !hasCut && !hasInsert && !spec.fadeTransitions &&
+    // Fast lossless passthrough trim (<0.3s, minimal RAM) when only start/end changed,
+    // or when a Discord-targeted plain trim already fits below the target limit.
+    const bool plainSingleClipEdit = !isMontage && !hasCut && !hasInsert && !spec.fadeTransitions &&
         spec.musicTracks.empty() && spec.transitions.empty() && spec.frameTransforms.empty() &&
-        spec.targetSizeMb == 0 && !spec.vertical916 &&
-        std::abs(defaultSpeed - 1.0) < 0.01 &&
-        spec.gameVolPct == 100 && spec.micVolPct == 100) {
+        !spec.vertical916 && std::abs(defaultSpeed - 1.0) < 0.01 &&
+        spec.gameVolPct == 100 && spec.micVolPct == 100;
+    if (plainSingleClipEdit && spec.targetSizeMb == 0) {
         if (FastPassthroughTrimMp4(spec.srcPath, spec.dstPath, startSec, endSec, cancelFlag)) {
             return true;
         }
         if (cancelFlag && cancelFlag->load()) {
             outError = "İşlem iptal edildi.";
             return false;
+        }
+    } else if (plainSingleClipEdit && spec.targetSizeMb > 0) {
+        const ULONGLONG maxStrictBytes = static_cast<ULONGLONG>(spec.targetSizeMb) * 1000ULL * 1000ULL - 65536ULL;
+        WIN32_FILE_ATTRIBUTE_DATA srcFad{};
+        double fullSrcDur = 0.0;
+        bool dummyMulti = false;
+        if (GetFileAttributesExW(spec.srcPath.c_str(), GetFileExInfoStandard, &srcFad) &&
+            ProbeClipAudioTracks(spec.srcPath, dummyMulti, &fullSrcDur) && fullSrcDur > 0.2) {
+            const ULONGLONG srcBytes = (static_cast<ULONGLONG>(srcFad.nFileSizeHigh) << 32) | srcFad.nFileSizeLow;
+            const double frac = std::max(0.05, std::min(1.0, (endSec - startSec) / fullSrcDur));
+            const ULONGLONG estBytes = static_cast<ULONGLONG>(static_cast<double>(srcBytes) * frac);
+            if (estBytes <= maxStrictBytes) {
+                const std::wstring passPath = spec.dstPath + L".pass.mp4";
+                DeleteFileW(passPath.c_str());
+                if (FastPassthroughTrimMp4(spec.srcPath, passPath, startSec, endSec, cancelFlag)) {
+                    WIN32_FILE_ATTRIBUTE_DATA passFad{};
+                    ULONGLONG passBytes = 0;
+                    if (GetFileAttributesExW(passPath.c_str(), GetFileExInfoStandard, &passFad)) {
+                        passBytes = (static_cast<ULONGLONG>(passFad.nFileSizeHigh) << 32) | passFad.nFileSizeLow;
+                    }
+                    if (passBytes > 0 && passBytes <= maxStrictBytes &&
+                        MoveFileExW(passPath.c_str(), spec.dstPath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+                        Logger::Log("EditMp4Clip: lossless Discord passthrough ok (%llu bytes <= %llu)", passBytes, maxStrictBytes);
+                        return true;
+                    }
+                }
+                DeleteFileW(passPath.c_str());
+                if (cancelFlag && cancelFlag->load()) {
+                    outError = "İşlem iptal edildi.";
+                    return false;
+                }
+            }
         }
     }
 
@@ -3157,33 +3199,30 @@ static bool EditMp4ClipImpl(const ClipEditSpec& spec, std::string& outError,
     const bool anyAudio = foundA || !decodedMusic.empty();
 
     UINT32 outW = srcW, outH = srcH, outFpsN = fpsN, outFpsD = fpsD, outBr = avgBr;
+    UINT32 audioAvgBytesPerSec = 24000;
     const bool isDiscordExport = (spec.targetSizeMb > 0);
     if (spec.vertical916) {
         outW = (srcH >= 1080) ? 1080u : 720u;
         outH = (srcH >= 1080) ? 1920u : 1280u;
     }
-    if (maxSegSpeed < 0.99) {
-        outFpsN = std::max<uint32_t>(15u, static_cast<uint32_t>(std::lround((static_cast<double>(fpsN) / fpsD) * maxSegSpeed)));
-        outFpsD = 1;
-    } else if (!isDiscordExport && maxSegSpeed > 1.01) {
+    if (!isDiscordExport && maxSegSpeed > 1.01) {
         outBr = std::min<uint32_t>(24000000u, static_cast<uint32_t>(outBr * 1.25));
     }
     if (isDiscordExport) {
-        const double targetBits = static_cast<double>(spec.targetSizeMb) * 8.0 * 1024.0 * 1024.0 * 0.91;
-        const double audioBits = anyAudio ? (96000.0 * totalOutDurSec) : 0.0;
+        // Keep close to the MB limit without over-shrinking, match actual AAC bitrate, and always preserve source FPS (e.g. 60 FPS).
+        const double targetBits = static_cast<double>(spec.targetSizeMb) * 8.0 * 1024.0 * 1024.0 * 0.942;
+        const double vBpsTest = (targetBits - (anyAudio ? 128000.0 * totalOutDurSec : 0.0)) / totalOutDurSec;
+        audioAvgBytesPerSec = (vBpsTest >= 2200000.0) ? 16000u : 12000u;
+        const double audioBits = anyAudio ? (static_cast<double>(audioAvgBytesPerSec) * 8.0 * totalOutDurSec) : 0.0;
         double vBpsD = (targetBits - audioBits) / totalOutDurSec;
-        uint32_t vBps = static_cast<uint32_t>(std::max(450000.0, std::min(12000000.0, vBpsD)));
-        if (vBps < 2000000u) {
+        uint32_t vBps = static_cast<uint32_t>(std::max(450000.0, std::min(20000000.0, vBpsD)));
+        if (vBps < 1500000u) {
             if (!spec.vertical916 && outH > 720) {
                 outW = 1280;
                 outH = 720;
             } else if (spec.vertical916 && outW > 720) {
                 outW = 720;
                 outH = 1280;
-            }
-            if ((outFpsN / outFpsD) > 30) {
-                outFpsN = 30;
-                outFpsD = 1;
             }
         }
         outBr = vBps;
@@ -3204,6 +3243,7 @@ static bool EditMp4ClipImpl(const ClipEditSpec& spec, std::string& outError,
     ep.outFpsN = outFpsN;
     ep.outFpsD = outFpsD;
     ep.outBr = outBr;
+    ep.audioAvgBytesPerSec = audioAvgBytesPerSec;
     ep.yuvMatrix = yuvMatrix;
     ep.primaries = primaries;
     ep.transFunc = transFunc;

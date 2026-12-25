@@ -4419,7 +4419,7 @@ LRESULT MainWindow::OnMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                             break;
                         case BTN_MNT_EXPORT_NORMAL: StartMontageExport(0); break;
                         case BTN_MNT_EXPORT_DISC10: StartMontageExport(10); break;
-                        case BTN_MNT_EXPORT_DISC25: StartMontageExport(25); break;
+                        case BTN_MNT_EXPORT_DISC25: StartMontageExport(20); break;
                         case BTN_MNT_CANCEL:
                             trimCancel_.store(true);
                             SetFooterMessage(L"Montaj iptal ediliyor...");
@@ -5600,10 +5600,9 @@ void MainWindow::ShowUpdateNotesModal() {
 
     st.tag = updater_.LatestTag();
     st.notes =
-        L"• 'Link Al' Boş / 0 Saniyelik Link & %1'e Dönme Düzeltmesi: Catbox'ın büyük dosyalarda HTTP 200 dönüp klibin sadece ilk ~10 MB'ını saklama (0 sn bozuk video) hatası tespit edildi. Artık Catbox linkinin boyutu bayt bayt doğrulanıyor; 25 MB üzeri klipler doğrudan Gofile Avrupa (EU) sunucularına tam ve eksiksiz yükleniyor.\r\n\r\n"
-        L"• Web Aktarımı XSS & Güvenlik Düzeltmesi: Telefon Aktarımı web sayfasında klip adıyla kod çalıştırma (XSS) açığı tamamen kapatıldı (innerHTML ve satır içi script kaldırıldı, sıkı CSP /app.js eklendi). Ayrıca PIN deneme sınırı (429), Host doğrulaması ve CORS kısıtlaması getirildi.\r\n\r\n"
-        L"• Android APK & Windows Güvenliği: Yol koruma, yedeklemeden PIN hariç tutma, System32 DLL koruması ve yönetici modunda normal kullanıcı yetkisiyle açma.\r\n\r\n"
-        L"• Performans İyileştirmeleri: Arka plan GPU/CPU kullanımı düşürüldü, galeri ve stüdyo çizimi hızlandırıldı.";
+        L"• Discord Sıkıştırmada Tam 60 FPS Koruması: 'Discord ≤20 MB' ve 'Discord ≤10 MB' çıktılarında kare hızı (FPS) artık kesinlikle düşürülmez; klibiniz 60 FPS ise yine akıcı 60 FPS kalır.\r\n\r\n"
+        L"• Gereksiz Boyut Kesintisi Giderildi: Hedef boyut payı ve ses bit hızı dengelendi; klipler 18 MB'a kadar gereksiz sıkıştırılmak yerine 20 MB sınırının hemen altında (~19 MB) çok daha yüksek görüntü kalitesiyle kaydedilir ve seçilen kesit zaten sınırın altındaysa kayıpsız aktarılır.\r\n\r\n"
+        L"• 'Link Al' & Güvenlik Güncellemeleri: Catbox bayt doğrulaması, 25 MB üzeri kliplerin Gofile EU ile tam yüklenmesi, Web Aktarımı XSS/CSP sertleştirmesi ve masaüstü kısayolu/sürüm koruması dahildir.";
     st.brBg = CreateSolidBrush(RGB(16, 20, 29));
     st.brEdit = CreateSolidBrush(RGB(22, 28, 42));
     st.fFont = CreateFontW(-MulDiv(9, static_cast<int>(dpi_), 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,

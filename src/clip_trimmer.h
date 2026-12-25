@@ -71,7 +71,7 @@ struct ClipEditSpec {
     int gameVolPct = 100;
     int micVolPct = 100;
 
-    // Optional target file size in MB (e.g. 10 or 25 for Discord; 0 = keep original)
+    // Optional target file size in MB (e.g. 10 or 20 for Discord; 0 = keep original)
     int targetSizeMb = 0;
 
     // Optional 9:16 vertical Shorts/Reels export (centered 16:9 gameplay + dimmed vertical background)
