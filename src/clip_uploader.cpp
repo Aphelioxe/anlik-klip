@@ -1,6 +1,7 @@
 #include "clip_uploader.h"
 #include "clip_trimmer.h"
 #include "clip_library.h"
+#include "com_ptr.h"
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -8,6 +9,7 @@
 #include <winhttp.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <vector>
 
@@ -35,17 +37,107 @@ std::string TrimAscii(const std::string& s) {
     return s.substr(a, b - a);
 }
 
-std::string ExtractJsonStringField(const std::string& json, const char* key) {
+std::string ExtractJsonStringField(const std::string& json, const char* key, size_t startAt = 0) {
     std::string pat = std::string("\"") + key + "\"";
-    size_t kpos = json.find(pat);
+    size_t kpos = json.find(pat, startAt);
     if (kpos == std::string::npos) return {};
     size_t colon = json.find(':', kpos + pat.size());
     if (colon == std::string::npos) return {};
     size_t q1 = json.find('"', colon + 1);
     if (q1 == std::string::npos) return {};
-    size_t q2 = json.find('"', q1 + 1);
-    if (q2 == std::string::npos || q2 <= q1 + 1) return {};
-    return json.substr(q1 + 1, q2 - q1 - 1);
+
+    std::string out;
+    for (size_t i = q1 + 1; i < json.size(); ++i) {
+        char c = json[i];
+        if (c == '\\' && i + 1 < json.size()) {
+            char nxt = json[++i];
+            if (nxt == '/' || nxt == '\\' || nxt == '"') out.push_back(nxt);
+            else if (nxt == 'n') out.push_back('\n');
+            else if (nxt == 'r') out.push_back('\r');
+            else if (nxt == 't') out.push_back('\t');
+            else out.push_back(nxt);
+        } else if (c == '"') {
+            return out;
+        } else {
+            out.push_back(c);
+        }
+    }
+    return {};
+}
+
+bool IsSafeGofileSubdomain(const std::string& name) {
+    if (name.empty() || name.size() > 64) return false;
+    for (unsigned char c : name) {
+        if (!std::isalnum(c) && c != '-') return false;
+    }
+    return true;
+}
+
+bool FetchGofileUploadEndpoint(std::wstring& outHost, std::wstring& outPath) {
+    outHost = L"upload.gofile.io";
+    outPath = L"/uploadfile";
+
+    HINTERNET hSession = WinHttpOpen(L"AnlikKlip/1.4",
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!hSession) return false;
+    WinHttpSetTimeouts(hSession, 5000, 6000, 6000, 8000);
+
+    HINTERNET hConnect = WinHttpConnect(hSession, L"api.gofile.io", INTERNET_DEFAULT_HTTPS_PORT, 0);
+    HINTERNET hReq = hConnect ? WinHttpOpenRequest(hConnect, L"GET", L"/servers",
+        nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE) : nullptr;
+
+    std::string body;
+    DWORD status = 0;
+    if (hReq &&
+        WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+        WinHttpReceiveResponse(hReq, nullptr)) {
+        DWORD scSz = sizeof(status);
+        WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            WINHTTP_HEADER_NAME_BY_INDEX, &status, &scSz, WINHTTP_NO_HEADER_INDEX);
+        DWORD avail = 0;
+        while (status == 200 && WinHttpQueryDataAvailable(hReq, &avail) && avail > 0) {
+            if (body.size() + avail > 256 * 1024) break;
+            std::string part(avail, '\0');
+            DWORD got = 0;
+            if (!WinHttpReadData(hReq, &part[0], avail, &got) || got == 0) break;
+            part.resize(got);
+            body += part;
+            avail = 0;
+        }
+    }
+
+    if (hReq) WinHttpCloseHandle(hReq);
+    if (hConnect) WinHttpCloseHandle(hConnect);
+    WinHttpCloseHandle(hSession);
+
+    if (status != 200 || body.empty()) return false;
+
+    std::string firstAny;
+    std::string firstEu;
+    size_t pos = 0;
+    while (pos < body.size()) {
+        size_t npos = body.find("\"name\"", pos);
+        if (npos == std::string::npos) break;
+        std::string srvName = ExtractJsonStringField(body, "name", npos);
+        size_t objEnd = body.find('}', npos);
+        std::string zone = (objEnd != std::string::npos && objEnd > npos)
+            ? ExtractJsonStringField(body.substr(npos, objEnd - npos), "zone")
+            : std::string{};
+        if (IsSafeGofileSubdomain(srvName)) {
+            if (firstAny.empty()) firstAny = srvName;
+            if (zone == "eu" && firstEu.empty()) {
+                firstEu = srvName;
+                break;
+            }
+        }
+        pos = npos + 6;
+    }
+
+    const std::string chosen = !firstEu.empty() ? firstEu : firstAny;
+    if (chosen.empty()) return false;
+    outHost = Utf8ToWide(chosen + ".gofile.io");
+    outPath = L"/contents/uploadfile";
+    return true;
 }
 
 bool WriteAllWinHttp(HINTERNET hReq, const void* data, DWORD len, DWORD& outErr) {
@@ -70,7 +162,6 @@ bool MultipartUploadFile(
     const char* fileFieldName,
     const std::wstring& filePath,
     const std::wstring& publicPath, // only its file name is sent: the temp copy has a private name
-    ULONGLONG fileSize,
     const std::function<void(int pct)>& onProgress,
     std::atomic<bool>& cancelFlag,
     DWORD& outStatus,
@@ -85,6 +176,21 @@ bool MultipartUploadFile(
     for (char& ch : fnameUtf8) {
         if (ch == '"' || ch == '\r' || ch == '\n') ch = '_';
     }
+
+    HANDLE hFile = CreateFileW(filePath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) {
+        outErr = L"Klip dosyası açılamadı.";
+        return false;
+    }
+
+    LARGE_INTEGER liSize{};
+    if (!GetFileSizeEx(hFile, &liSize) || liSize.QuadPart <= 0) {
+        CloseHandle(hFile);
+        outErr = L"Klip dosyası boş veya okunamadı.";
+        return false;
+    }
+    const ULONGLONG fileSize = static_cast<ULONGLONG>(liSize.QuadPart);
 
     static const char kBoundary[] = "----AnlikKlipBoundary7F9A2C";
     std::string prefix = extraFieldsPrefix;
@@ -102,25 +208,20 @@ bool MultipartUploadFile(
 
     ULONGLONG totalLen = prefix.size() + fileSize + suffix.size();
     if (totalLen > 0xFFFFFFFFULL) {
+        CloseHandle(hFile);
         outErr = L"Dosya boyutu WinHTTP tek istek sınırını aşıyor.";
         return false;
     }
 
-    HANDLE hFile = CreateFileW(filePath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-    if (hFile == INVALID_HANDLE_VALUE) {
-        outErr = L"Klip dosyası açılamadı.";
-        return false;
-    }
-
     HINTERNET hSession = WinHttpOpen(L"AnlikKlip/1.4",
-        WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSession) {
         CloseHandle(hFile);
         outErr = L"WinHTTP oturumu başlatılamadı.";
         return false;
     }
-    WinHttpSetTimeouts(hSession, 10000, 15000, 120000, 120000);
+    // 5-minute receive timeout so large uploads do not fail while the server commits the file.
+    WinHttpSetTimeouts(hSession, 15000, 20000, 120000, 300000);
 
     HINTERNET hConnect = WinHttpConnect(hSession, host, INTERNET_DEFAULT_HTTPS_PORT, 0);
     if (!hConnect) {
@@ -151,9 +252,10 @@ bool MultipartUploadFile(
     }
 
     if (ok) {
+        if (onProgress) onProgress(0);
         std::vector<BYTE> chunk(65536);
         ULONGLONG sent = 0;
-        int lastPct = -1;
+        int lastPct = 0;
         while (!cancelFlag.load()) {
             DWORD bytesRead = 0;
             if (!ReadFile(hFile, chunk.data(), static_cast<DWORD>(chunk.size()), &bytesRead, nullptr)) {
@@ -167,10 +269,12 @@ bool MultipartUploadFile(
                 break;
             }
             sent += bytesRead;
-            int pct = static_cast<int>((sent * 100ULL) / std::max<ULONGLONG>(1, fileSize));
+            // Reserve 96..100 for server response so the bar never shows 100% before a link is confirmed.
+            int pct = static_cast<int>((sent * 95ULL) / std::max<ULONGLONG>(1, fileSize));
+            pct = std::max(0, std::min(95, pct));
             if (pct != lastPct && onProgress) {
                 lastPct = pct;
-                onProgress(std::max(0, std::min(100, pct)));
+                onProgress(pct);
             }
         }
         if (cancelFlag.load()) {
@@ -186,6 +290,7 @@ bool MultipartUploadFile(
     CloseHandle(hFile);
 
     if (ok) {
+        if (onProgress) onProgress(96);
         ok = WinHttpReceiveResponse(hReq, nullptr);
         if (!ok) lastErr = GetLastError();
     }
@@ -197,6 +302,7 @@ bool MultipartUploadFile(
 
         DWORD avail = 0;
         while (WinHttpQueryDataAvailable(hReq, &avail) && avail > 0) {
+            if (outBody.size() + avail > 1024 * 1024) break;
             std::string part(avail, '\0');
             DWORD got = 0;
             if (WinHttpReadData(hReq, &part[0], avail, &got) && got > 0) {
@@ -214,12 +320,16 @@ bool MultipartUploadFile(
     WinHttpCloseHandle(hSession);
 
     if (!ok) {
+        Logger::Log("ClipUploader: %ls%ls WinHTTP failed (err=%lu)", host, path, lastErr);
         if (outErr.empty()) {
             wchar_t eb[96] = {};
             swprintf(eb, 96, L"Yükleme başarısız (hata %lu).", lastErr);
             outErr = eb;
         }
         return false;
+    }
+    if (outStatus != 200) {
+        Logger::Log("ClipUploader: %ls%ls HTTP %lu (%zu bytes)", host, path, outStatus, outBody.size());
     }
     return true;
 }
@@ -228,7 +338,7 @@ bool MultipartUploadFile(
 
 ClipUploadResult UploadClipToShareLink(
     const std::wstring& filePath,
-    const std::function<void(int pct)>& onProgress,
+    const std::function<void(int pct, int stage)>& onProgress,
     std::atomic<bool>& cancelFlag) {
     ClipUploadResult res;
 
@@ -268,6 +378,7 @@ ClipUploadResult UploadClipToShareLink(
         ~TempGuard() { if (!p.empty()) DeleteFileW(p.c_str()); }
     } tempGuard{ tempFixed };
 
+    std::wstring catErr;
     // 1) Primary for <= 195 MB: Catbox.moe (gives direct .mp4 URL that plays in browser & embeds in Discord)
     if (fileSize <= 195ULL * 1024ULL * 1024ULL) {
         std::string catPrefix = "------AnlikKlipBoundary7F9A2C\r\n"
@@ -276,14 +387,23 @@ ClipUploadResult UploadClipToShareLink(
         DWORD status = 0;
         std::string body;
         std::wstring err;
+        auto cbCat = [&](int pct) { if (onProgress) onProgress(pct, 0); };
         if (MultipartUploadFile(L"catbox.moe", L"/user/api.php", catPrefix, "fileToUpload",
-                uploadPath, filePath, fileSize, onProgress, cancelFlag, status, body, err)) {
+                uploadPath, filePath, cbCat, cancelFlag, status, body, err)) {
             std::string url = TrimAscii(body);
             if (status == 200 && IsSafeShareUrl(Utf8ToWide(url))) {
+                if (onProgress) onProgress(100, 0);
                 res.ok = true;
                 res.url = Utf8ToWide(url);
+                Logger::Log("ClipUploader: catbox ok (%llu bytes)", fileSize);
                 return res;
             }
+            wchar_t cb[64] = {};
+            swprintf(cb, 64, L"Catbox HTTP %lu", status);
+            catErr = cb;
+            Logger::Log("ClipUploader: catbox rejected status=%lu body=%.120s", status, url.c_str());
+        } else {
+            catErr = err;
         }
         if (cancelFlag.load()) {
             res.error = L"Yükleme iptal edildi.";
@@ -291,24 +411,39 @@ ClipUploadResult UploadClipToShareLink(
         }
     }
 
-    // 2) Fallback (or > 195 MB): Gofile.io (gives watch/download page URL)
+    // 2) Fallback (or > 195 MB): Gofile.io regional EU server (faster and avoids global proxy timeouts)
+    std::wstring goHost, goPath;
+    FetchGofileUploadEndpoint(goHost, goPath);
+    Logger::Log("ClipUploader: falling back to %ls%ls", goHost.c_str(), goPath.c_str());
+
     DWORD status = 0;
     std::string body;
     std::wstring err;
-    if (MultipartUploadFile(L"upload.gofile.io", L"/uploadfile", "", "file",
-            uploadPath, filePath, fileSize, onProgress, cancelFlag, status, body, err)) {
+    auto cbGo = [&](int pct) { if (onProgress) onProgress(pct, 1); };
+    if (MultipartUploadFile(goHost.c_str(), goPath.c_str(), "", "file",
+            uploadPath, filePath, cbGo, cancelFlag, status, body, err)) {
         std::string dlPage = ExtractJsonStringField(body, "downloadPage");
         if (status == 200 && IsSafeShareUrl(Utf8ToWide(dlPage))) {
+            if (onProgress) onProgress(100, 1);
             res.ok = true;
             res.url = Utf8ToWide(dlPage);
+            Logger::Log("ClipUploader: gofile ok (%llu bytes)", fileSize);
             return res;
         }
-        wchar_t eb[96] = {};
-        swprintf(eb, 96, L"Sunucu yanıtı geçersiz (HTTP %lu).", status);
+        wchar_t eb[128] = {};
+        if (!catErr.empty()) {
+            swprintf(eb, 128, L"%ls; Gofile HTTP %lu.", catErr.c_str(), status);
+        } else {
+            swprintf(eb, 128, L"Gofile yanıtı geçersiz (HTTP %lu).", status);
+        }
         res.error = eb;
         return res;
     }
 
-    res.error = err.empty() ? L"Yükleme başarısız." : err;
+    if (!catErr.empty() && !err.empty()) {
+        res.error = catErr + L"; Gofile: " + err;
+    } else {
+        res.error = err.empty() ? L"Yükleme başarısız." : err;
+    }
     return res;
 }

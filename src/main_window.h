@@ -473,6 +473,8 @@ private:
     bool OnStudioButtonClick(int targetBtnId);
 
     bool uploadBusy_ = false;
+    int uploadPct_ = 0;
+    int uploadStage_ = 0;
     std::atomic<bool> uploadCancel_{false};
     std::thread uploadThread_;
     std::wstring uploadFilePath_;

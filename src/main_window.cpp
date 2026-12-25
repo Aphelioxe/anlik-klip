@@ -1573,6 +1573,8 @@ void MainWindow::StartUploadClip(const std::wstring& filePath) {
     if (uploadBusy_ || trimBusy_ || filePath.empty() || !hwnd_) return;
     StopUploadWorker();
     uploadBusy_ = true;
+    uploadPct_ = 0;
+    uploadStage_ = 0;
     uploadFilePath_ = filePath;
     uploadCancel_.store(false);
     SetFooterMessage(L"Link oluşturuluyor... %0");
@@ -1581,8 +1583,8 @@ void MainWindow::StartUploadClip(const std::wstring& filePath) {
     uploadThread_ = std::thread([this, target, filePath]() {
         auto* res = new ClipUploadResult(UploadClipToShareLink(
             filePath,
-            [target](int pct) {
-                PostMessageW(target, WM_MW_UPLOAD_PROGRESS, static_cast<WPARAM>(pct), 0);
+            [target](int pct, int stage) {
+                PostMessageW(target, WM_MW_UPLOAD_PROGRESS, static_cast<WPARAM>(pct), static_cast<LPARAM>(stage));
             },
             uploadCancel_));
         if (!PostMessageW(target, WM_MW_UPLOAD_DONE, 0, reinterpret_cast<LPARAM>(res))) {
@@ -2737,7 +2739,13 @@ void MainWindow::PaintWindow(HDC targetDc, const RECT& dirty) {
                 fileCopiedNow ? Gc(22, 101, 52) : Gc(28, 34, 47),
                 fileCopiedNow ? Gc(21, 128, 61) : Gc(40, 49, 68),
                 fileCopiedNow ? Gc(74, 222, 128, 160) : Gc(52, 64, 86), !trimBusy_);
-            addBtnPx(BTN_PLY_SHARE, cw - S(444), S(18), S(82), S(34), uploadBusy_ ? L"Yükleniyor" : L"Link Al",
+            wchar_t plyShareLbl[32] = L"Link Al";
+            if (uploadBusy_) {
+                if (uploadPct_ >= 96) swprintf(plyShareLbl, 32, L"Onay...");
+                else if (uploadStage_ == 1) swprintf(plyShareLbl, 32, L"Gofile %%%d", uploadPct_);
+                else swprintf(plyShareLbl, 32, L"%%%d", uploadPct_);
+            }
+            addBtnPx(BTN_PLY_SHARE, cw - S(444), S(18), S(82), S(34), plyShareLbl,
                 Gc(28, 34, 47), Gc(40, 49, 68), Gc(52, 64, 86), !trimBusy_ && !uploadBusy_);
             addBtnPx(BTN_PLY_FAV, cw - S(356), S(18), S(74), S(34), curFav ? L"★ Fav" : L"☆ Fav",
                 curFav ? Gc(92, 68, 14) : Gc(28, 34, 47),
@@ -3251,7 +3259,12 @@ void MainWindow::PaintWindow(HDC targetDc, const RECT& dirty) {
                 selFav ? Gc(68, 52, 16) : Gc(26, 33, 49),
                 selFav ? Gc(92, 68, 18) : Gc(36, 46, 68),
                 selFav ? Gc(234, 179, 8, 140) : Gc(46, 58, 84), hasSel);
-            addBtnPx(BTN_CLIP_SHARE, S(426), dockY + S(11), S(82), S(34), uploadBusy_ ? L"Yükleniyor" : L"Link Al",
+            wchar_t clipShareLbl[32] = L"Link Al";
+            if (uploadBusy_) {
+                if (uploadPct_ >= 96) swprintf(clipShareLbl, 32, L"Onay...");
+                else swprintf(clipShareLbl, 32, L"%%%d", uploadPct_);
+            }
+            addBtnPx(BTN_CLIP_SHARE, S(426), dockY + S(11), S(82), S(34), clipShareLbl,
                 Gc(26, 33, 49), Gc(36, 46, 68), Gc(46, 58, 84), hasSel && !uploadBusy_);
             addBtnPx(BTN_CLIP_RENAME, S(514), dockY + S(11), S(78), S(34), L"Adlandır",
                 Gc(26, 33, 49), Gc(36, 46, 68), Gc(46, 58, 84), hasSel);
@@ -3710,8 +3723,16 @@ LRESULT MainWindow::OnMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         }
 
         case WM_MW_UPLOAD_PROGRESS: {
-            wchar_t pbuf[64] = {};
-            swprintf(pbuf, 64, L"Link oluşturuluyor... %%%d", static_cast<int>(wParam));
+            uploadPct_ = static_cast<int>(wParam);
+            uploadStage_ = static_cast<int>(lParam);
+            wchar_t pbuf[96] = {};
+            if (uploadStage_ == 1) {
+                if (uploadPct_ >= 96) swprintf(pbuf, 96, L"Yedek sunucu (Gofile) onayı bekleniyor...");
+                else swprintf(pbuf, 96, L"Yedek sunucuya (Gofile) yükleniyor... %%%d", uploadPct_);
+            } else {
+                if (uploadPct_ >= 96) swprintf(pbuf, 96, L"Link oluşturuluyor... Sunucu onayı bekleniyor");
+                else swprintf(pbuf, 96, L"Link oluşturuluyor... %%%d", uploadPct_);
+            }
             SetFooterMessage(pbuf);
             return 0;
         }
@@ -3720,6 +3741,8 @@ LRESULT MainWindow::OnMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             auto* res = reinterpret_cast<ClipUploadResult*>(lParam);
             if (uploadThread_.joinable()) uploadThread_.join();
             uploadBusy_ = false;
+            uploadPct_ = 0;
+            uploadStage_ = 0;
             if (res) {
                 if (res->ok && !res->url.empty()) {
                     for (auto& cc : clips_) {
@@ -5577,9 +5600,9 @@ void MainWindow::ShowUpdateNotesModal() {
 
     st.tag = updater_.LatestTag();
     st.notes =
+        L"• 'Link Al' Yükleme Düzeltmesi: %100'den sonra aniden %1'e dönme sorunu düzeltildi. Veri gönderimi %95'e ulaştığında sunucu onayı bekleniyor; Catbox yanıt vermezse kullanıcıya açık bilgi verilerek Türkiye'ye yakın Gofile Avrupa (EU) sunucusuna geçiliyor ve zaman aşımı 5 dakikaya çıkarıldı.\r\n\r\n"
         L"• Web Aktarımı XSS & Güvenlik Düzeltmesi: Telefon Aktarımı web sayfasında klip adıyla kod çalıştırma (XSS) açığı tamamen kapatıldı (innerHTML ve satır içi script kaldırıldı, sıkı CSP /app.js eklendi). Ayrıca PIN deneme sınırı (429), Host doğrulaması ve CORS kısıtlaması getirildi.\r\n\r\n"
-        L"• Android APK Güvenliği: Sunucudan gelen dosya adları/boyutları için yol koruma (path traversal), PIN'in yalnızca HTTP başlığında gönderilmesi, ağ değişikliğinde otomatik bağlantının kesilmesi ve yedeklemeden PIN hariç tutma eklendi.\r\n\r\n"
-        L"• Windows & Medya Koruması: DLL'lerin yalnızca System32'den yüklenmesi, yönetici modunda açılan klasör ve linklerin normal kullanıcı yetkisiyle açılması ve bozuk MP4 boyut sınırları eklendi.\r\n\r\n"
+        L"• Android APK & Windows Güvenliği: Yol koruma, yedeklemeden PIN hariç tutma, System32 DLL koruması ve yönetici modunda normal kullanıcı yetkisiyle açma.\r\n\r\n"
         L"• Performans İyileştirmeleri: Arka plan GPU/CPU kullanımı düşürüldü, galeri ve stüdyo çizimi hızlandırıldı.";
     st.brBg = CreateSolidBrush(RGB(16, 20, 29));
     st.brEdit = CreateSolidBrush(RGB(22, 28, 42));
