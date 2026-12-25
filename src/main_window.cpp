@@ -3727,8 +3727,8 @@ LRESULT MainWindow::OnMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             uploadStage_ = static_cast<int>(lParam);
             wchar_t pbuf[96] = {};
             if (uploadStage_ == 1) {
-                if (uploadPct_ >= 96) swprintf(pbuf, 96, L"Yedek sunucu (Gofile) onayı bekleniyor...");
-                else swprintf(pbuf, 96, L"Yedek sunucuya (Gofile) yükleniyor... %%%d", uploadPct_);
+                if (uploadPct_ >= 96) swprintf(pbuf, 96, L"Link oluşturuluyor... Gofile onayı bekleniyor");
+                else swprintf(pbuf, 96, L"Gofile'a yükleniyor... %%%d", uploadPct_);
             } else {
                 if (uploadPct_ >= 96) swprintf(pbuf, 96, L"Link oluşturuluyor... Sunucu onayı bekleniyor");
                 else swprintf(pbuf, 96, L"Link oluşturuluyor... %%%d", uploadPct_);
@@ -5600,7 +5600,7 @@ void MainWindow::ShowUpdateNotesModal() {
 
     st.tag = updater_.LatestTag();
     st.notes =
-        L"• 'Link Al' Yükleme Düzeltmesi: %100'den sonra aniden %1'e dönme sorunu düzeltildi. Veri gönderimi %95'e ulaştığında sunucu onayı bekleniyor; Catbox yanıt vermezse kullanıcıya açık bilgi verilerek Türkiye'ye yakın Gofile Avrupa (EU) sunucusuna geçiliyor ve zaman aşımı 5 dakikaya çıkarıldı.\r\n\r\n"
+        L"• 'Link Al' Boş / 0 Saniyelik Link & %1'e Dönme Düzeltmesi: Catbox'ın büyük dosyalarda HTTP 200 dönüp klibin sadece ilk ~10 MB'ını saklama (0 sn bozuk video) hatası tespit edildi. Artık Catbox linkinin boyutu bayt bayt doğrulanıyor; 25 MB üzeri klipler doğrudan Gofile Avrupa (EU) sunucularına tam ve eksiksiz yükleniyor.\r\n\r\n"
         L"• Web Aktarımı XSS & Güvenlik Düzeltmesi: Telefon Aktarımı web sayfasında klip adıyla kod çalıştırma (XSS) açığı tamamen kapatıldı (innerHTML ve satır içi script kaldırıldı, sıkı CSP /app.js eklendi). Ayrıca PIN deneme sınırı (429), Host doğrulaması ve CORS kısıtlaması getirildi.\r\n\r\n"
         L"• Android APK & Windows Güvenliği: Yol koruma, yedeklemeden PIN hariç tutma, System32 DLL koruması ve yönetici modunda normal kullanıcı yetkisiyle açma.\r\n\r\n"
         L"• Performans İyileştirmeleri: Arka plan GPU/CPU kullanımı düşürüldü, galeri ve stüdyo çizimi hızlandırıldı.";

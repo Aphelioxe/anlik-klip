@@ -11,9 +11,14 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <cwchar>
 #include <vector>
 
 namespace {
+
+// Catbox frequently truncates or rejects uploads larger than ~15-25 MB while still returning HTTP 200.
+// Keep Catbox for smaller clips (<= 25 MB, verified byte-for-byte after upload) and route larger clips directly to Gofile EU.
+constexpr ULONGLONG kCatboxMaxBytes = 25ULL * 1024ULL * 1024ULL;
 
 std::string WideToUtf8(const std::wstring& ws) {
     int n = WideCharToMultiByte(CP_UTF8, 0, ws.c_str(), static_cast<int>(ws.size()), nullptr, 0, nullptr, nullptr);
@@ -63,6 +68,83 @@ std::string ExtractJsonStringField(const std::string& json, const char* key, siz
         }
     }
     return {};
+}
+
+bool ExtractJsonUInt64Field(const std::string& json, const char* key, ULONGLONG& outVal) {
+    std::string pat = std::string("\"") + key + "\"";
+    size_t kpos = json.find(pat);
+    if (kpos == std::string::npos) return false;
+    size_t colon = json.find(':', kpos + pat.size());
+    if (colon == std::string::npos) return false;
+    size_t p = colon + 1;
+    while (p < json.size() && (json[p] == ' ' || json[p] == '\t')) ++p;
+    if (p >= json.size() || !std::isdigit(static_cast<unsigned char>(json[p]))) return false;
+    char* end = nullptr;
+    outVal = _strtoui64(json.c_str() + p, &end, 10);
+    return end != (json.c_str() + p);
+}
+
+bool VerifyRemoteUrlExactSize(const std::wstring& url, ULONGLONG expectedSize, ULONGLONG& outGotSize) {
+    outGotSize = 0;
+    URL_COMPONENTS uc{};
+    uc.dwStructSize = sizeof(uc);
+    wchar_t host[256] = {};
+    wchar_t path[1024] = {};
+    uc.lpszHostName = host;
+    uc.dwHostNameLength = 256;
+    uc.lpszUrlPath = path;
+    uc.dwUrlPathLength = 1024;
+    if (!WinHttpCrackUrl(url.c_str(), 0, 0, &uc) || uc.nScheme != INTERNET_SCHEME_HTTPS) {
+        return false;
+    }
+
+    HINTERNET hSession = WinHttpOpen(L"AnlikKlip/1.4",
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!hSession) return false;
+    WinHttpSetTimeouts(hSession, 5000, 6000, 6000, 10000);
+
+    HINTERNET hConnect = WinHttpConnect(hSession, host, uc.nPort, 0);
+    HINTERNET hReq = hConnect ? WinHttpOpenRequest(hConnect, L"GET", path,
+        nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE) : nullptr;
+
+    bool ok = false;
+    if (hReq) {
+        WinHttpAddRequestHeaders(hReq, L"Range: bytes=0-0\r\n", -1L, WINHTTP_ADDREQ_FLAG_ADD);
+        if (WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+            WinHttpReceiveResponse(hReq, nullptr)) {
+            DWORD status = 0;
+            DWORD scSz = sizeof(status);
+            WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                WINHTTP_HEADER_NAME_BY_INDEX, &status, &scSz, WINHTTP_NO_HEADER_INDEX);
+
+            if (status == 206) {
+                wchar_t cr[128] = {};
+                DWORD crSz = sizeof(cr);
+                if (WinHttpQueryHeaders(hReq, WINHTTP_QUERY_CONTENT_RANGE,
+                        WINHTTP_HEADER_NAME_BY_INDEX, cr, &crSz, WINHTTP_NO_HEADER_INDEX)) {
+                    const wchar_t* slash = wcsrchr(cr, L'/');
+                    if (slash && std::iswdigit(slash[1])) {
+                        outGotSize = _wcstoui64(slash + 1, nullptr, 10);
+                        ok = (outGotSize == expectedSize);
+                    }
+                }
+            } else if (status == 200) {
+                wchar_t cl[64] = {};
+                DWORD clSz = sizeof(cl);
+                if (WinHttpQueryHeaders(hReq, WINHTTP_QUERY_CONTENT_LENGTH,
+                        WINHTTP_HEADER_NAME_BY_INDEX, cl, &clSz, WINHTTP_NO_HEADER_INDEX) &&
+                    std::iswdigit(cl[0])) {
+                    outGotSize = _wcstoui64(cl, nullptr, 10);
+                    ok = (outGotSize == expectedSize);
+                }
+            }
+        }
+    }
+
+    if (hReq) WinHttpCloseHandle(hReq);
+    if (hConnect) WinHttpCloseHandle(hConnect);
+    WinHttpCloseHandle(hSession);
+    return ok;
 }
 
 bool IsSafeGofileSubdomain(const std::string& name) {
@@ -166,9 +248,11 @@ bool MultipartUploadFile(
     std::atomic<bool>& cancelFlag,
     DWORD& outStatus,
     std::string& outBody,
-    std::wstring& outErr) {
+    std::wstring& outErr,
+    ULONGLONG* outSentFileBytes = nullptr) {
     outStatus = 0;
     outBody.clear();
+    if (outSentFileBytes) *outSentFileBytes = 0;
 
     size_t slash = publicPath.find_last_of(L"\\/");
     std::wstring wfname = (slash != std::wstring::npos) ? publicPath.substr(slash + 1) : L"klip.mp4";
@@ -191,6 +275,7 @@ bool MultipartUploadFile(
         return false;
     }
     const ULONGLONG fileSize = static_cast<ULONGLONG>(liSize.QuadPart);
+    if (outSentFileBytes) *outSentFileBytes = fileSize;
 
     static const char kBoundary[] = "----AnlikKlipBoundary7F9A2C";
     std::string prefix = extraFieldsPrefix;
@@ -269,7 +354,7 @@ bool MultipartUploadFile(
                 break;
             }
             sent += bytesRead;
-            // Reserve 96..100 for server response so the bar never shows 100% before a link is confirmed.
+            // Reserve 96..100 for server verification so the bar never shows 100% before a working link is confirmed.
             int pct = static_cast<int>((sent * 95ULL) / std::max<ULONGLONG>(1, fileSize));
             pct = std::max(0, std::min(95, pct));
             if (pct != lastPct && onProgress) {
@@ -280,6 +365,9 @@ bool MultipartUploadFile(
         if (cancelFlag.load()) {
             ok = FALSE;
             outErr = L"Yükleme iptal edildi.";
+        } else if (ok && sent != fileSize) {
+            ok = FALSE;
+            outErr = L"Dosya okuma tamamlanamadı.";
         }
     }
 
@@ -379,29 +467,39 @@ ClipUploadResult UploadClipToShareLink(
     } tempGuard{ tempFixed };
 
     std::wstring catErr;
-    // 1) Primary for <= 195 MB: Catbox.moe (gives direct .mp4 URL that plays in browser & embeds in Discord)
-    if (fileSize <= 195ULL * 1024ULL * 1024ULL) {
+    // 1) Catbox.moe for small clips (<= 25 MB, verified byte-exact after upload so truncated links are rejected)
+    if (fileSize <= kCatboxMaxBytes) {
         std::string catPrefix = "------AnlikKlipBoundary7F9A2C\r\n"
                                 "Content-Disposition: form-data; name=\"reqtype\"\r\n\r\n"
                                 "fileupload\r\n";
         DWORD status = 0;
         std::string body;
         std::wstring err;
+        ULONGLONG actualBytes = fileSize;
         auto cbCat = [&](int pct) { if (onProgress) onProgress(pct, 0); };
         if (MultipartUploadFile(L"catbox.moe", L"/user/api.php", catPrefix, "fileToUpload",
-                uploadPath, filePath, cbCat, cancelFlag, status, body, err)) {
-            std::string url = TrimAscii(body);
-            if (status == 200 && IsSafeShareUrl(Utf8ToWide(url))) {
-                if (onProgress) onProgress(100, 0);
-                res.ok = true;
-                res.url = Utf8ToWide(url);
-                Logger::Log("ClipUploader: catbox ok (%llu bytes)", fileSize);
-                return res;
+                uploadPath, filePath, cbCat, cancelFlag, status, body, err, &actualBytes)) {
+            std::wstring wurl = Utf8ToWide(TrimAscii(body));
+            if (status == 200 && IsSafeShareUrl(wurl)) {
+                ULONGLONG remoteSize = 0;
+                if (VerifyRemoteUrlExactSize(wurl, actualBytes, remoteSize)) {
+                    if (onProgress) onProgress(100, 0);
+                    res.ok = true;
+                    res.url = wurl;
+                    Logger::Log("ClipUploader: catbox ok (%llu bytes verified)", actualBytes);
+                    return res;
+                }
+                wchar_t cb[96] = {};
+                swprintf(cb, 96, L"Catbox eksik dosya sakladı (%llu / %llu)", remoteSize, actualBytes);
+                catErr = cb;
+                Logger::Log("ClipUploader: catbox truncated upload! got=%llu expected=%llu (%ls)",
+                    remoteSize, actualBytes, wurl.c_str());
+            } else {
+                wchar_t cb[64] = {};
+                swprintf(cb, 64, L"Catbox HTTP %lu", status);
+                catErr = cb;
+                Logger::Log("ClipUploader: catbox rejected status=%lu", status);
             }
-            wchar_t cb[64] = {};
-            swprintf(cb, 64, L"Catbox HTTP %lu", status);
-            catErr = cb;
-            Logger::Log("ClipUploader: catbox rejected status=%lu body=%.120s", status, url.c_str());
         } else {
             catErr = err;
         }
@@ -411,27 +509,34 @@ ClipUploadResult UploadClipToShareLink(
         }
     }
 
-    // 2) Fallback (or > 195 MB): Gofile.io regional EU server (faster and avoids global proxy timeouts)
+    // 2) Gofile.io regional EU server (used directly for > 25 MB clips, or if Catbox failed/truncated)
     std::wstring goHost, goPath;
     FetchGofileUploadEndpoint(goHost, goPath);
-    Logger::Log("ClipUploader: falling back to %ls%ls", goHost.c_str(), goPath.c_str());
+    Logger::Log("ClipUploader: uploading via %ls%ls (%llu bytes)", goHost.c_str(), goPath.c_str(), fileSize);
 
     DWORD status = 0;
     std::string body;
     std::wstring err;
+    ULONGLONG actualBytes = fileSize;
     auto cbGo = [&](int pct) { if (onProgress) onProgress(pct, 1); };
     if (MultipartUploadFile(goHost.c_str(), goPath.c_str(), "", "file",
-            uploadPath, filePath, cbGo, cancelFlag, status, body, err)) {
+            uploadPath, filePath, cbGo, cancelFlag, status, body, err, &actualBytes)) {
         std::string dlPage = ExtractJsonStringField(body, "downloadPage");
-        if (status == 200 && IsSafeShareUrl(Utf8ToWide(dlPage))) {
+        std::wstring wdl = Utf8ToWide(dlPage);
+        ULONGLONG reportedSize = 0;
+        const bool hasSize = ExtractJsonUInt64Field(body, "size", reportedSize);
+        if (status == 200 && IsSafeShareUrl(wdl) && (!hasSize || reportedSize == actualBytes)) {
             if (onProgress) onProgress(100, 1);
             res.ok = true;
-            res.url = Utf8ToWide(dlPage);
-            Logger::Log("ClipUploader: gofile ok (%llu bytes)", fileSize);
+            res.url = wdl;
+            Logger::Log("ClipUploader: gofile ok (%llu bytes verified)", actualBytes);
             return res;
         }
         wchar_t eb[128] = {};
-        if (!catErr.empty()) {
+        if (hasSize && reportedSize != actualBytes) {
+            swprintf(eb, 128, L"Gofile eksik dosya sakladı (%llu / %llu).", reportedSize, actualBytes);
+            Logger::Log("ClipUploader: gofile size mismatch! got=%llu expected=%llu", reportedSize, actualBytes);
+        } else if (!catErr.empty()) {
             swprintf(eb, 128, L"%ls; Gofile HTTP %lu.", catErr.c_str(), status);
         } else {
             swprintf(eb, 128, L"Gofile yanıtı geçersiz (HTTP %lu).", status);
