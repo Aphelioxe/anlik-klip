@@ -177,6 +177,199 @@ void UpdateFavoriteOnRename(const std::wstring& favPath, const std::wstring& old
     }
 }
 
+static std::wstring NormalizeCategoryName(const std::wstring& raw) {
+    std::wstring cleaned;
+    cleaned.reserve(raw.size());
+    for (wchar_t ch : raw) {
+        if (ch == L'\r' || ch == L'\n' || ch == L'\t') cleaned.push_back(L' ');
+        else if (ch >= 0x20) cleaned.push_back(ch);
+    }
+    size_t s = 0;
+    while (s < cleaned.size() && iswspace(cleaned[s])) ++s;
+    size_t e = cleaned.size();
+    while (e > s && iswspace(cleaned[e - 1])) --e;
+    std::wstring res = cleaned.substr(s, e - s);
+    if (res.size() > 32) res.resize(32);
+    while (!res.empty() && iswspace(res.back())) res.pop_back();
+    if (res.empty()) return L"";
+    if (_wcsicmp(res.c_str(), L"Genel") == 0 ||
+        _wcsicmp(res.c_str(), L"Kategorisiz") == 0 ||
+        _wcsicmp(res.c_str(), L"Tümü") == 0) {
+        return L"";
+    }
+    return res;
+}
+
+static int FindCategoryIndex(const std::vector<std::wstring>& cats, const std::wstring& name) {
+    for (size_t i = 0; i < cats.size(); ++i) {
+        if (_wcsicmp(cats[i].c_str(), name.c_str()) == 0) return static_cast<int>(i);
+    }
+    return -1;
+}
+
+std::wstring GetFavCategoriesFilePath() {
+    return GetPersistentDataDir() + L"\\favori_kategoriler.txt";
+}
+
+FavCategoryData LoadFavCategories(const std::wstring& catPath) {
+    FavCategoryData data;
+    if (catPath.empty()) return data;
+    FILE* fp = nullptr;
+    if (_wfopen_s(&fp, catPath.c_str(), L"rb") != 0 || !fp) return data;
+
+    fseek(fp, 0, SEEK_END);
+    long sz = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    std::vector<std::pair<std::wstring, std::wstring>> pendingClips;
+    if (sz > 0 && sz < 4 * 1024 * 1024) {
+        std::string raw(static_cast<size_t>(sz), '\0');
+        size_t got = fread(&raw[0], 1, raw.size(), fp);
+        raw.resize(got);
+        auto toW = [](const std::string& s) -> std::wstring {
+            int wl = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
+            std::wstring w(wl > 0 ? static_cast<size_t>(wl) : 0, L'\0');
+            if (wl > 0) MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), &w[0], wl);
+            return w;
+        };
+        size_t pos = 0;
+        while (pos < raw.size()) {
+            size_t nl = raw.find_first_of("\r\n", pos);
+            size_t end = (nl == std::string::npos) ? raw.size() : nl;
+            if (end > pos) {
+                std::string line = raw.substr(pos, end - pos);
+                if (line.compare(0, 4, "CAT\t") == 0) {
+                    std::wstring cn = NormalizeCategoryName(toW(line.substr(4)));
+                    if (!cn.empty() && FindCategoryIndex(data.categories, cn) < 0) {
+                        data.categories.push_back(std::move(cn));
+                    }
+                } else if (line.compare(0, 5, "CLIP\t") == 0) {
+                    size_t t2 = line.find('\t', 5);
+                    if (t2 != std::string::npos && t2 > 5 && t2 + 1 < line.size()) {
+                        std::wstring fk = ToLowerCopy(ExtractFileNameOnly(toW(line.substr(5, t2 - 5))));
+                        std::wstring cn = NormalizeCategoryName(toW(line.substr(t2 + 1)));
+                        if (!fk.empty() && !cn.empty()) {
+                            pendingClips.emplace_back(std::move(fk), std::move(cn));
+                        }
+                    }
+                }
+            }
+            pos = (nl == std::string::npos) ? raw.size() : nl + 1;
+        }
+    }
+    fclose(fp);
+
+    for (auto& kv : pendingClips) {
+        int idx = FindCategoryIndex(data.categories, kv.second);
+        if (idx >= 0) {
+            data.clipToCategory[kv.first] = data.categories[static_cast<size_t>(idx)];
+        }
+    }
+    return data;
+}
+
+bool SaveFavCategories(const std::wstring& catPath, const FavCategoryData& data) {
+    if (catPath.empty()) return false;
+    std::wstring tmpPath = catPath + L".tmp";
+    FILE* fp = nullptr;
+    if (_wfopen_s(&fp, tmpPath.c_str(), L"wb") != 0 || !fp) return false;
+
+    auto writeUtf8 = [&](const std::wstring& w) {
+        int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+        if (n > 0) {
+            std::string utf8(static_cast<size_t>(n), '\0');
+            WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), &utf8[0], n, nullptr, nullptr);
+            fwrite(utf8.data(), 1, utf8.size(), fp);
+        }
+    };
+
+    for (const auto& cat : data.categories) {
+        std::wstring cn = NormalizeCategoryName(cat);
+        if (cn.empty()) continue;
+        writeUtf8(L"CAT\t" + cn + L"\n");
+    }
+    for (const auto& kv : data.clipToCategory) {
+        if (kv.first.empty() || kv.second.empty()) continue;
+        int idx = FindCategoryIndex(data.categories, kv.second);
+        if (idx >= 0) {
+            writeUtf8(L"CLIP\t" + kv.first + L"\t" + data.categories[static_cast<size_t>(idx)] + L"\n");
+        }
+    }
+    fclose(fp);
+    return MoveFileExW(tmpPath.c_str(), catPath.c_str(), MOVEFILE_REPLACE_EXISTING) != FALSE;
+}
+
+bool AddFavCategory(const std::wstring& catPath, const std::wstring& rawName, std::wstring* outCanonicalName) {
+    std::wstring cn = NormalizeCategoryName(rawName);
+    if (cn.empty()) return false;
+    FavCategoryData data = LoadFavCategories(catPath);
+    if (FindCategoryIndex(data.categories, cn) >= 0) return false;
+    data.categories.push_back(cn);
+    if (!SaveFavCategories(catPath, data)) return false;
+    if (outCanonicalName) *outCanonicalName = cn;
+    return true;
+}
+
+bool RenameFavCategory(const std::wstring& catPath, const std::wstring& oldName, const std::wstring& rawNewName, std::wstring* outCanonicalNewName) {
+    std::wstring newCn = NormalizeCategoryName(rawNewName);
+    if (newCn.empty()) return false;
+    FavCategoryData data = LoadFavCategories(catPath);
+    int oldIdx = FindCategoryIndex(data.categories, oldName);
+    if (oldIdx < 0) return false;
+    int dupIdx = FindCategoryIndex(data.categories, newCn);
+    if (dupIdx >= 0 && dupIdx != oldIdx) return false;
+    std::wstring prevExact = data.categories[static_cast<size_t>(oldIdx)];
+    data.categories[static_cast<size_t>(oldIdx)] = newCn;
+    for (auto& kv : data.clipToCategory) {
+        if (_wcsicmp(kv.second.c_str(), prevExact.c_str()) == 0) {
+            kv.second = newCn;
+        }
+    }
+    if (!SaveFavCategories(catPath, data)) return false;
+    if (outCanonicalNewName) *outCanonicalNewName = newCn;
+    return true;
+}
+
+bool DeleteFavCategory(const std::wstring& catPath, const std::wstring& categoryName) {
+    FavCategoryData data = LoadFavCategories(catPath);
+    int idx = FindCategoryIndex(data.categories, categoryName);
+    if (idx < 0) return false;
+    std::wstring exact = data.categories[static_cast<size_t>(idx)];
+    data.categories.erase(data.categories.begin() + idx);
+    for (auto it = data.clipToCategory.begin(); it != data.clipToCategory.end(); ) {
+        if (_wcsicmp(it->second.c_str(), exact.c_str()) == 0) it = data.clipToCategory.erase(it);
+        else ++it;
+    }
+    return SaveFavCategories(catPath, data);
+}
+
+bool SetClipFavCategory(const std::wstring& catPath, const std::wstring& fileName, const std::wstring& categoryName) {
+    std::wstring key = ToLowerCopy(ExtractFileNameOnly(fileName));
+    if (key.empty()) return false;
+    FavCategoryData data = LoadFavCategories(catPath);
+    if (categoryName.empty()) {
+        if (data.clipToCategory.erase(key) == 0) return true;
+        return SaveFavCategories(catPath, data);
+    }
+    int idx = FindCategoryIndex(data.categories, categoryName);
+    if (idx < 0) return false;
+    data.clipToCategory[key] = data.categories[static_cast<size_t>(idx)];
+    return SaveFavCategories(catPath, data);
+}
+
+void UpdateFavCategoryOnRename(const std::wstring& catPath, const std::wstring& oldFileName, const std::wstring& newFileName) {
+    std::wstring oldKey = ToLowerCopy(ExtractFileNameOnly(oldFileName));
+    std::wstring newKey = ToLowerCopy(ExtractFileNameOnly(newFileName));
+    if (oldKey.empty() || newKey.empty() || oldKey == newKey) return;
+    FavCategoryData data = LoadFavCategories(catPath);
+    auto it = data.clipToCategory.find(oldKey);
+    if (it != data.clipToCategory.end()) {
+        std::wstring cat = it->second;
+        data.clipToCategory.erase(it);
+        data.clipToCategory[newKey] = cat;
+        SaveFavCategories(catPath, data);
+    }
+}
+
 std::wstring GetClipLinksFilePath() {
     return GetPersistentDataDir() + L"\\klip_linkleri.txt";
 }
@@ -286,6 +479,7 @@ std::vector<ClipItem> ScanClipsFolder(const std::wstring& dir, const std::wstrin
 
     std::unordered_set<std::wstring> favs;
     if (!favPath.empty()) favs = LoadFavorites(favPath);
+    auto favCats = LoadFavCategories(GetFavCategoriesFilePath());
     auto links = LoadClipLinks(GetClipLinksFilePath());
 
     std::wstring pattern = dir;
@@ -311,6 +505,12 @@ std::vector<ClipItem> ScanClipsFolder(const std::wstring& dir, const std::wstrin
         std::wstring lowerName = ToLowerCopy(name);
         if (!favs.empty()) {
             item.isFavorite = (favs.find(lowerName) != favs.end());
+        }
+        if (item.isFavorite) {
+            auto cit = favCats.clipToCategory.find(lowerName);
+            if (cit != favCats.clipToCategory.end()) {
+                item.favCategory = cit->second;
+            }
         }
         auto lit = links.find(lowerName);
         if (lit != links.end()) {

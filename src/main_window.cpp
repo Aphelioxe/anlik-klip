@@ -253,7 +253,10 @@ LRESULT CALLBACK RenameDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
-bool ShowRenamePopup(HWND owner, HINSTANCE hInst, UINT dpi, HFONT font, std::wstring& ioName) {
+bool ShowTextPromptPopup(HWND owner, HINSTANCE hInst, UINT dpi, HFONT font,
+                         const wchar_t* winTitle, const wchar_t* fieldLabel,
+                         const wchar_t* okBtnText, std::wstring& ioName,
+                         bool allowEmpty = false) {
     auto S = [&](int px) { return MulDiv(px, static_cast<int>(dpi), 96); };
     static bool reg = false;
     const wchar_t* cls = L"AnlikKlipRenameDlg2";
@@ -277,16 +280,16 @@ bool ShowRenamePopup(HWND owner, HINSTANCE hInst, UINT dpi, HFONT font, std::wst
     int x = orc.left + ((orc.right - orc.left) - w) / 2;
     int y = orc.top + ((orc.bottom - orc.top) - h) / 2;
 
-    HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, cls, L"Klibi Yeniden Adlandır",
+    HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, cls, winTitle,
         WS_POPUP | WS_CAPTION | WS_SYSMENU, x, y, w, h, owner, nullptr, hInst, &st);
     ApplyDarkTitleBarAndControls(dlg);
 
-    HWND lbl = CreateWindowExW(0, L"STATIC", L"Yeni klip adı:", WS_CHILD | WS_VISIBLE,
+    HWND lbl = CreateWindowExW(0, L"STATIC", fieldLabel, WS_CHILD | WS_VISIBLE,
         S(16), S(14), S(340), S(20), dlg, nullptr, hInst, nullptr);
     st.edt = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", ioName.c_str(),
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
         S(16), S(38), S(342), S(26), dlg, nullptr, hInst, nullptr);
-    HWND okBtn = CreateWindowExW(0, L"BUTTON", L"Kaydet",
+    HWND okBtn = CreateWindowExW(0, L"BUTTON", okBtnText,
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
         S(192), S(76), S(80), S(28), dlg, reinterpret_cast<HMENU>(IDOK), hInst, nullptr);
     HWND cancelBtn = CreateWindowExW(0, L"BUTTON", L"İptal",
@@ -315,11 +318,16 @@ bool ShowRenamePopup(HWND owner, HINSTANCE hInst, UINT dpi, HFONT font, std::wst
     DeleteObject(st.brBg);
     DeleteObject(st.brInput);
 
-    if (st.accepted && !st.text.empty()) {
+    if (st.accepted && (allowEmpty || !st.text.empty())) {
         ioName = st.text;
         return true;
     }
     return false;
+}
+
+bool ShowRenamePopup(HWND owner, HINSTANCE hInst, UINT dpi, HFONT font, std::wstring& ioName) {
+    return ShowTextPromptPopup(owner, hInst, dpi, font,
+        L"Klibi Yeniden Adlandır", L"Yeni klip adı:", L"Kaydet", ioName, false);
 }
 
 } // namespace
@@ -1070,8 +1078,16 @@ void MainWindow::RebuildFilteredView(const std::wstring& preferPath) {
     filteredIndices_.reserve(clips_.size());
     for (size_t i = 0; i < clips_.size(); ++i) {
         const auto& c = clips_[i];
-        if (favOnly_ && !c.isFavorite) continue;
-        if (!favOnly_ && c.isFavorite) continue;
+        if (favOnly_) {
+            if (!c.isFavorite) continue;
+            if (activeFavCat_.empty()) {
+                if (!c.favCategory.empty()) continue;
+            } else {
+                if (_wcsicmp(c.favCategory.c_str(), activeFavCat_.c_str()) != 0) continue;
+            }
+        } else {
+            if (c.isFavorite) continue;
+        }
         if (!qLower.empty()) {
             std::wstring nameLower = ToLowerStr(c.fileName);
             if (nameLower.find(qLower) == std::wstring::npos) continue;
@@ -1102,6 +1118,18 @@ void MainWindow::RefreshClips(const std::wstring& selectPath) {
         want = clips_[filteredIndices_[static_cast<size_t>(selectedIdx_)]].filePath;
     }
 
+    favCategories_ = LoadFavCategories(GetFavCategoriesFilePath());
+    if (!activeFavCat_.empty()) {
+        bool foundCat = false;
+        for (const auto& cn : favCategories_.categories) {
+            if (_wcsicmp(cn.c_str(), activeFavCat_.c_str()) == 0) {
+                activeFavCat_ = cn;
+                foundCat = true;
+                break;
+            }
+        }
+        if (!foundCat) activeFavCat_.clear();
+    }
     clips_ = ScanClipsFolder(app_.Config().outputDir, GetFavoritesFilePath());
     RebuildFilteredView(want);
 }
@@ -2047,10 +2075,70 @@ RECT MainWindow::GetMicVolBarRect() const {
 
 // ================= GALLERY & HIT TESTING =================
 
+std::vector<MainWindow::FavCatPillRect> MainWindow::ComputeFavCategoryPills(int cw, int* outBottomY) const {
+    std::vector<FavCatPillRect> pills;
+    const int startX = S(242);
+    const int startY = S(80);
+    const int pillH = S(26);
+    const int gapX = S(6);
+    const int gapY = S(6);
+    const int maxX = std::max(startX + S(180), cw - S(22));
+
+    HDC hdc = GetDC(nullptr);
+    HGDIOBJ oldF = nullptr;
+    if (hdc) {
+        HFONT hf = boldFont_ ? boldFont_ : font_;
+        if (hf) oldF = SelectObject(hdc, hf);
+    }
+    auto measurePillW = [&](const std::wstring& txt, int minW) -> int {
+        int tw = static_cast<int>(txt.size()) * S(8);
+        if (hdc && !txt.empty()) {
+            SIZE sz{};
+            if (GetTextExtentPoint32W(hdc, txt.c_str(), static_cast<int>(txt.size()), &sz)) {
+                tw = sz.cx;
+            }
+        }
+        return std::min(maxX - startX, std::max(minW, tw + S(24)));
+    };
+
+    int cx = startX;
+    int cy = startY;
+    auto pushPill = [&](int btnId, int catIdx, const std::wstring& txt, int minW) {
+        int pw = measurePillW(txt, minW);
+        if (cx > startX && cx + pw > maxX) {
+            cx = startX;
+            cy += pillH + gapY;
+        }
+        pills.push_back({ btnId, catIdx, RECT{ cx, cy, cx + pw, cy + pillH } });
+        cx += pw + gapX;
+    };
+
+    pushPill(BTN_FAV_CAT_GENEL, -1, L"Genel", S(62));
+    const size_t maxCats = std::min<size_t>(favCategories_.categories.size(), 500);
+    for (size_t i = 0; i < maxCats; ++i) {
+        pushPill(BTN_FAV_CAT_BASE + static_cast<int>(i), static_cast<int>(i),
+            favCategories_.categories[i], S(54));
+    }
+    pushPill(BTN_FAV_CAT_ADD, -2, L"+ Kategori", S(94));
+
+    if (hdc) {
+        if (oldF) SelectObject(hdc, oldF);
+        ReleaseDC(nullptr, hdc);
+    }
+    if (outBottomY) *outBottomY = cy + pillH;
+    return pills;
+}
+
 RECT MainWindow::GetGridViewportRect() const {
     RECT cli{ 0, 0, S(920), S(620) };
     if (hwnd_) GetClientRect(hwnd_, &cli);
-    return RECT{ S(242), S(82), cli.right - S(22), cli.bottom - S(86) };
+    int gridTop = S(82);
+    if (favOnly_) {
+        int catBottom = S(106);
+        ComputeFavCategoryPills(cli.right, &catBottom);
+        gridTop = catBottom + S(6);
+    }
+    return RECT{ S(242), gridTop, cli.right - S(22), cli.bottom - S(86) };
 }
 
 void MainWindow::GetGridMetrics(int& outCols, int& outCardW, int& outCardH, int& outGapX, int& outGapY) const {
@@ -2223,11 +2311,164 @@ void MainWindow::ToggleFavoriteForViewIdx(int viewIdx) {
     ClipItem& item = clips_[rawIdx];
     item.isFavorite = !item.isFavorite;
     SetClipFavorite(GetFavoritesFilePath(), item.fileName, item.isFavorite);
+    if (!item.isFavorite) {
+        item.favCategory.clear();
+        SetClipFavCategory(GetFavCategoriesFilePath(), item.fileName, L"");
+    }
     SetFooterMessage(item.isFavorite ? L"Klip favorilere eklendi." : L"Klip favorilerden çıkarıldı.");
-    if (favOnly_ && !playerOpen_) {
+    if (!playerOpen_) {
         RebuildFilteredView();
     } else if (hwnd_) {
         InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::AssignClipCategoryForViewIdx(int viewIdx, const std::wstring& catName, bool makeFavIfNeeded) {
+    int vi = (viewIdx >= 0) ? viewIdx : selectedIdx_;
+    if (vi < 0 || vi >= static_cast<int>(filteredIndices_.size())) return;
+    size_t rawIdx = filteredIndices_[static_cast<size_t>(vi)];
+    ClipItem& item = clips_[rawIdx];
+    if (!item.isFavorite) {
+        if (!makeFavIfNeeded) return;
+        item.isFavorite = true;
+        SetClipFavorite(GetFavoritesFilePath(), item.fileName, true);
+    }
+    std::wstring canonCat;
+    if (!catName.empty()) {
+        for (const auto& c : favCategories_.categories) {
+            if (_wcsicmp(c.c_str(), catName.c_str()) == 0) {
+                canonCat = c;
+                break;
+            }
+        }
+        if (canonCat.empty()) return;
+    }
+    SetClipFavCategory(GetFavCategoriesFilePath(), item.fileName, canonCat);
+    item.favCategory = canonCat;
+    favCategories_ = LoadFavCategories(GetFavCategoriesFilePath());
+    SetFooterMessage(canonCat.empty()
+        ? L"Klip 'Genel' favorilere taşındı."
+        : (L"Klip '" + canonCat + L"' kategorisine taşındı."));
+    if (!playerOpen_) {
+        RebuildFilteredView();
+    } else if (hwnd_) {
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::CreateFavoriteCategoryInteractive(int assignToViewIdx) {
+    std::wstring name;
+    if (!ShowTextPromptPopup(hwnd_, hInst_, dpi_, font_,
+            L"Yeni Favori Kategorisi",
+            L"Kategori adı (örn. Roblox, Valorant, LoL):",
+            L"Oluştur", name, false)) {
+        return;
+    }
+    std::wstring canonical;
+    if (!AddFavCategory(GetFavCategoriesFilePath(), name, &canonical)) {
+        SetFooterMessage(L"Kategori eklenemedi (boş, 'Genel' veya aynı isimde kategori var).");
+        return;
+    }
+    favCategories_ = LoadFavCategories(GetFavCategoriesFilePath());
+    if (assignToViewIdx >= 0) {
+        AssignClipCategoryForViewIdx(assignToViewIdx, canonical, true);
+    } else {
+        ClampScroll();
+        SetFooterMessage(L"Yeni kategori eklendi: " + canonical);
+    }
+}
+
+void MainWindow::RenameFavoriteCategoryInteractive(const std::wstring& oldCat) {
+    if (oldCat.empty()) return;
+    std::wstring newName = oldCat;
+    if (!ShowTextPromptPopup(hwnd_, hInst_, dpi_, font_,
+            L"Kategoriyi Yeniden Adlandır", L"Yeni kategori adı:", L"Kaydet", newName, false)) {
+        return;
+    }
+    std::wstring canonNew;
+    if (!RenameFavCategory(GetFavCategoriesFilePath(), oldCat, newName, &canonNew)) {
+        SetFooterMessage(L"Kategori adı değiştirilemedi (geçersiz veya çakışan isim).");
+        return;
+    }
+    if (!activeFavCat_.empty() && _wcsicmp(activeFavCat_.c_str(), oldCat.c_str()) == 0) {
+        activeFavCat_ = canonNew;
+    }
+    RefreshClips();
+    SetFooterMessage(L"Kategori güncellendi: " + canonNew);
+}
+
+void MainWindow::DeleteFavoriteCategoryInteractive(const std::wstring& catName) {
+    if (catName.empty()) return;
+    size_t inCat = 0;
+    for (const auto& c : clips_) {
+        if (c.isFavorite && !c.favCategory.empty() && _wcsicmp(c.favCategory.c_str(), catName.c_str()) == 0) {
+            ++inCat;
+        }
+    }
+    wchar_t msg[320] = {};
+    if (inCat > 0) {
+        swprintf(msg, 320,
+            L"'%ls' kategorisi silinsin mi?\n\nİçindeki %zu favori klip silinmez, 'Genel' favorilere taşınır.",
+            catName.c_str(), inCat);
+    } else {
+        swprintf(msg, 320, L"'%ls' kategorisi silinsin mi?", catName.c_str());
+    }
+    if (MessageBoxW(hwnd_, msg, L"Kategoriyi Sil", MB_YESNO | MB_ICONQUESTION) != IDYES) return;
+
+    DeleteFavCategory(GetFavCategoriesFilePath(), catName);
+    if (!activeFavCat_.empty() && _wcsicmp(activeFavCat_.c_str(), catName.c_str()) == 0) {
+        activeFavCat_.clear();
+    }
+    RefreshClips();
+    SetFooterMessage(L"Kategori silindi (klipler 'Genel'e taşındı): " + catName);
+}
+
+void MainWindow::AppendClipCategorySubmenu(HMENU sub, const ClipItem& clip, bool isFav,
+                                           UINT cmdGenel, UINT cmdNewCat, UINT cmdCatBase) const {
+    if (!sub) return;
+    UINT gFlags = MF_STRING | ((isFav && clip.favCategory.empty()) ? MF_CHECKED : 0);
+    AppendMenuW(sub, gFlags, cmdGenel, L"Genel (Kategorisiz)");
+    const size_t nCats = std::min<size_t>(favCategories_.categories.size(), 500);
+    if (nCats > 0) AppendMenuW(sub, MF_SEPARATOR, 0, nullptr);
+    for (size_t i = 0; i < nCats; ++i) {
+        const std::wstring& cn = favCategories_.categories[i];
+        bool cur = isFav && !clip.favCategory.empty() && (_wcsicmp(clip.favCategory.c_str(), cn.c_str()) == 0);
+        AppendMenuW(sub, MF_STRING | (cur ? MF_CHECKED : 0),
+            static_cast<UINT_PTR>(cmdCatBase + static_cast<UINT>(i)), cn.c_str());
+    }
+    AppendMenuW(sub, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(sub, MF_STRING, cmdNewCat, L"+ Yeni Kategori Oluştur...");
+}
+
+void MainWindow::HandleClipCategoryMenuCmd(int viewIdx, int cmd, bool makeFavIfNeeded,
+                                           UINT cmdGenel, UINT cmdNewCat, UINT cmdCatBase) {
+    if (cmd == static_cast<int>(cmdGenel)) {
+        AssignClipCategoryForViewIdx(viewIdx, L"", makeFavIfNeeded);
+    } else if (cmd == static_cast<int>(cmdNewCat)) {
+        CreateFavoriteCategoryInteractive(viewIdx);
+    } else if (cmd >= static_cast<int>(cmdCatBase)) {
+        size_t idx = static_cast<size_t>(cmd - static_cast<int>(cmdCatBase));
+        if (idx < favCategories_.categories.size()) {
+            AssignClipCategoryForViewIdx(viewIdx, favCategories_.categories[idx], makeFavIfNeeded);
+        }
+    }
+}
+
+void MainWindow::OpenClipCategoryMenu(int viewIdx, POINT screenPt, bool bottomAlign) {
+    int vi = (viewIdx >= 0) ? viewIdx : selectedIdx_;
+    if (vi < 0 || vi >= static_cast<int>(filteredIndices_.size())) return;
+    const ClipItem& clip = clips_[filteredIndices_[static_cast<size_t>(vi)]];
+    HMENU m = CreatePopupMenu();
+    if (!m) return;
+    constexpr UINT kCmdGenel = 100;
+    constexpr UINT kCmdNewCat = 101;
+    constexpr UINT kCmdCatBase = 1000;
+    AppendClipCategorySubmenu(m, clip, clip.isFavorite, kCmdGenel, kCmdNewCat, kCmdCatBase);
+    UINT flags = TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN | (bottomAlign ? TPM_BOTTOMALIGN : TPM_TOPALIGN);
+    int cmd = static_cast<int>(TrackPopupMenuEx(m, flags, screenPt.x, screenPt.y, hwnd_, nullptr));
+    DestroyMenu(m);
+    if (cmd > 0) {
+        HandleClipCategoryMenuCmd(vi, cmd, true, kCmdGenel, kCmdNewCat, kCmdCatBase);
     }
 }
 
@@ -2265,6 +2506,7 @@ void MainWindow::RenameSelected() {
         size_t sl = newPath.find_last_of(L"\\/");
         std::wstring newName = (sl != std::wstring::npos) ? newPath.substr(sl + 1) : newPath;
         UpdateFavoriteOnRename(GetFavoritesFilePath(), oldName, newName);
+        UpdateFavCategoryOnRename(GetFavCategoriesFilePath(), oldName, newName);
         UpdateClipLinkOnRename(GetClipLinksFilePath(), oldName, newName);
         InvalidateClipMetadata(oldPath);
 
@@ -2294,6 +2536,7 @@ void MainWindow::DeleteSelected() {
 
     if (TrashClipFile(c.filePath)) {
         SetClipFavorite(GetFavoritesFilePath(), c.fileName, false);
+        SetClipFavCategory(GetFavCategoriesFilePath(), c.fileName, L"");
         SetClipShareLink(GetClipLinksFilePath(), c.fileName, L"");
         InvalidateClipMetadata(c.filePath);
         ForgetThumbnail(c.filePath);
@@ -3044,11 +3287,39 @@ void MainWindow::PaintWindow(HDC targetDc, const RECT& dirty) {
             wchar_t metaInfo[160] = {};
             if (searchQuery_.empty() && !favOnly_) {
                 swprintf(metaInfo, 160, L"%zu klip  •  %zu favori", clips_.size(), favCount);
+            } else if (favOnly_) {
+                if (activeFavCat_.empty()) {
+                    if (favCategories_.categories.empty()) {
+                        swprintf(metaInfo, 160, L"%zu favori klip", filteredIndices_.size());
+                    } else {
+                        swprintf(metaInfo, 160, L"Genel: %zu  •  Toplam %zu favori", filteredIndices_.size(), favCount);
+                    }
+                } else {
+                    swprintf(metaInfo, 160, L"%ls: %zu klip  •  Sağ tıkla düzenle", activeFavCat_.c_str(), filteredIndices_.size());
+                }
             } else {
                 swprintf(metaInfo, 160, L"%zu / %zu klip gösteriliyor", filteredIndices_.size(), clips_.size());
             }
             g.DrawString(metaInfo, -1, &fSmall,
                 Gdiplus::RectF((float)S(540), (float)S(50), (float)S(358), (float)S(20)), &sfLeft, &brMuted);
+
+            if (favOnly_) {
+                auto pills = ComputeFavCategoryPills(cw);
+                for (const auto& pill : pills) {
+                    bool isAct = (pill.catIdx == -1 && activeFavCat_.empty()) ||
+                                 (pill.catIdx >= 0 && static_cast<size_t>(pill.catIdx) < favCategories_.categories.size() &&
+                                  _wcsicmp(favCategories_.categories[static_cast<size_t>(pill.catIdx)].c_str(), activeFavCat_.c_str()) == 0);
+                    bool isAdd = (pill.catIdx == -2);
+                    std::wstring lbl = (pill.catIdx == -1) ? L"Genel"
+                                     : (isAdd ? L"+ Kategori" : favCategories_.categories[static_cast<size_t>(pill.catIdx)]);
+                    Gdiplus::Color cBase = isAct ? Gc(120, 83, 14) : (isAdd ? Gc(22, 46, 86) : Gc(24, 31, 48));
+                    Gdiplus::Color cHov  = isAct ? Gc(146, 100, 18) : (isAdd ? Gc(37, 99, 235) : Gc(36, 46, 68));
+                    Gdiplus::Color cBdr  = isAct ? Gc(250, 204, 21) : (isAdd ? Gc(96, 165, 250, 170) : Gc(54, 70, 102));
+                    addBtnPx(pill.btnId, pill.rc.left, pill.rc.top,
+                        pill.rc.right - pill.rc.left, pill.rc.bottom - pill.rc.top,
+                        lbl, cBase, cHov, cBdr, true);
+                }
+            }
 
             RECT vp = GetGridViewportRect();
             if (filteredIndices_.empty()) {
@@ -3056,19 +3327,30 @@ void MainWindow::PaintWindow(HDC targetDc, const RECT& dirty) {
                     (float)S(14), Gc(20, 25, 35));
                 StrokeRoundRect(g, (float)vp.left, (float)vp.top, (float)(vp.right - vp.left), (float)(vp.bottom - vp.top),
                     (float)S(14), Gc(40, 48, 65));
+                const int emptyMidY = vp.top + std::max(S(60), (static_cast<int>(vp.bottom - vp.top) / 2) - S(30));
                 if (clips_.empty()) {
                     g.DrawString(L"Henüz kayıtlı klip yok", -1, &fTitle,
-                        Gdiplus::RectF((float)vp.left, (float)(vp.top + S(160)), (float)(vp.right - vp.left), (float)S(32)),
+                        Gdiplus::RectF((float)vp.left, (float)(emptyMidY - S(10)), (float)(vp.right - vp.left), (float)S(32)),
                         &sfCenter, &brText);
                     wchar_t hint[160] = {};
                     swprintf(hint, 160, L"Oyun oynarken %ls tuşuna bastığınızda son %d saniye otomatik olarak buraya kaydedilir.",
                         hk.c_str(), app_.Config().clipSeconds);
                     g.DrawString(hint, -1, &fMed,
-                        Gdiplus::RectF((float)(vp.left + S(40)), (float)(vp.top + S(200)), (float)(vp.right - vp.left - S(80)), (float)S(36)),
+                        Gdiplus::RectF((float)(vp.left + S(40)), (float)(emptyMidY + S(30)), (float)(vp.right - vp.left - S(80)), (float)S(36)),
                         &sfCenter, &brMuted);
                 } else {
-                    g.DrawString(favOnly_ ? L"Henüz favori klip yok veya arama eşleşmedi" : L"Aramanızla eşleşen klip bulunamadı",
-                        -1, &fTitle, Gdiplus::RectF((float)vp.left, (float)(vp.top + S(175)), (float)(vp.right - vp.left), (float)S(32)),
+                    std::wstring emptyTitle = L"Aramanızla eşleşen klip bulunamadı";
+                    if (favOnly_) {
+                        if (!activeFavCat_.empty()) {
+                            emptyTitle = L"'" + activeFavCat_ + L"' kategorisinde henüz klip yok";
+                        } else if (favCount > 0 && !favCategories_.categories.empty() && searchQuery_.empty()) {
+                            emptyTitle = L"Kategorisiz favori klip yok (tümü kategorilere ayrılmış)";
+                        } else {
+                            emptyTitle = L"Henüz favori klip yok veya arama eşleşmedi";
+                        }
+                    }
+                    g.DrawString(emptyTitle.c_str(),
+                        -1, &fTitle, Gdiplus::RectF((float)vp.left, (float)emptyMidY, (float)(vp.right - vp.left), (float)S(32)),
                         &sfCenter, &brText);
                 }
             } else {
@@ -3086,19 +3368,28 @@ void MainWindow::PaintWindow(HDC targetDc, const RECT& dirty) {
                     }
                     FillRoundRect(g, (float)vp.left, (float)(y + S(4)), (float)S(3), (float)S(16), 1.5f, accent);
                     Gdiplus::SolidBrush hdrBr(accent);
+                    Gdiplus::RectF mBox{};
+                    g.MeasureString(title, -1, &fBold, Gdiplus::PointF(0, 0), &sfLeft, &mBox);
+                    const int titleW = std::min(static_cast<int>(vp.right - vp.left - S(64)), std::max(S(90), static_cast<int>(std::ceil(mBox.Width)) + S(6)));
                     g.DrawString(title, -1, &fBold,
-                        Gdiplus::RectF((float)(vp.left + S(10)), (float)y, (float)S(160), (float)S(24)), &sfLeft, &hdrBr);
+                        Gdiplus::RectF((float)(vp.left + S(10)), (float)y, (float)titleW, (float)S(24)), &sfLeft, &hdrBr);
 
                     wchar_t cntBuf[16] = {};
                     swprintf(cntBuf, 16, L"%d", count);
-                    FillRoundRect(g, (float)(vp.left + S(148)), (float)(y + S(3)), (float)S(32), (float)S(18), (float)S(9),
+                    const int cntX = vp.left + S(14) + titleW;
+                    FillRoundRect(g, (float)cntX, (float)(y + S(3)), (float)S(32), (float)S(18), (float)S(9),
                         Gc(accent.GetR(), accent.GetG(), accent.GetB(), 38));
                     g.DrawString(cntBuf, -1, &fSmall,
-                        Gdiplus::RectF((float)(vp.left + S(148)), (float)(y + S(3)), (float)S(32), (float)S(18)), &sfCenter, &hdrBr);
+                        Gdiplus::RectF((float)cntX, (float)(y + S(3)), (float)S(32), (float)S(18)), &sfCenter, &hdrBr);
                 };
 
                 if (favHy >= 0) {
-                    drawSectionHeader(favHy, L"★  Favoriler", favCnt, Gc(250, 204, 21), false);
+                    std::wstring secHdr = L"★  Favoriler";
+                    if (favOnly_) {
+                        if (!activeFavCat_.empty()) secHdr = L"★  " + activeFavCat_;
+                        else if (!favCategories_.categories.empty()) secHdr = L"★  Genel Favoriler";
+                    }
+                    drawSectionHeader(favHy, secHdr.c_str(), favCnt, Gc(250, 204, 21), false);
                 }
                 if (normHy >= 0) {
                     drawSectionHeader(normHy, L"Normal Klipler", normCnt, Gc(147, 197, 253), favCnt > 0);
@@ -3253,30 +3544,54 @@ void MainWindow::PaintWindow(HDC targetDc, const RECT& dirty) {
             FillRoundRect(g, (float)S(242), (float)dockY, (float)(cw - S(264)), (float)S(56), (float)S(12), Gc(16, 21, 33));
             StrokeRoundRect(g, (float)S(242), (float)dockY, (float)(cw - S(264)), (float)S(56), (float)S(12), Gc(38, 48, 70));
 
-            addBtnPx(BTN_CLIP_PLAY, S(254), dockY + S(11), S(82), S(34), L"▶  İzle",
-                Gc(37, 99, 235), Gc(59, 130, 246), Gc(96, 165, 250, 130), hasSel);
-            addBtnPx(BTN_CLIP_FAV, S(342), dockY + S(11), S(78), S(34), selFav ? L"★ Fav" : L"☆ Fav",
-                selFav ? Gc(68, 52, 16) : Gc(26, 33, 49),
-                selFav ? Gc(92, 68, 18) : Gc(36, 46, 68),
-                selFav ? Gc(234, 179, 8, 140) : Gc(46, 58, 84), hasSel);
             wchar_t clipShareLbl[32] = L"Link Al";
             if (uploadBusy_) {
                 if (uploadPct_ >= 96) swprintf(clipShareLbl, 32, L"Onay...");
                 else swprintf(clipShareLbl, 32, L"%%%d", uploadPct_);
             }
-            addBtnPx(BTN_CLIP_SHARE, S(426), dockY + S(11), S(82), S(34), clipShareLbl,
-                Gc(26, 33, 49), Gc(36, 46, 68), Gc(46, 58, 84), hasSel && !uploadBusy_);
-            addBtnPx(BTN_CLIP_RENAME, S(514), dockY + S(11), S(78), S(34), L"Adlandır",
-                Gc(26, 33, 49), Gc(36, 46, 68), Gc(46, 58, 84), hasSel);
-            addBtnPx(BTN_CLIP_REVEAL, S(598), dockY + S(11), S(74), S(34), L"Klasör",
-                Gc(26, 33, 49), Gc(36, 46, 68), Gc(46, 58, 84), hasSel);
-            addBtnPx(BTN_CLIP_DELETE, S(678), dockY + S(11), S(48), S(34), L"Sil",
-                Gc(42, 22, 28), Gc(127, 29, 29), Gc(185, 28, 28, 110), hasSel);
+            int rightAreaX = S(736);
+            if (favOnly_) {
+                addBtnPx(BTN_CLIP_PLAY, S(254), dockY + S(11), S(68), S(34), L"▶ İzle",
+                    Gc(37, 99, 235), Gc(59, 130, 246), Gc(96, 165, 250, 130), hasSel);
+                addBtnPx(BTN_CLIP_FAV, S(328), dockY + S(11), S(64), S(34), selFav ? L"★ Fav" : L"☆ Fav",
+                    selFav ? Gc(68, 52, 16) : Gc(26, 33, 49),
+                    selFav ? Gc(92, 68, 18) : Gc(36, 46, 68),
+                    selFav ? Gc(234, 179, 8, 140) : Gc(46, 58, 84), hasSel);
+                bool hasCat = hasSel && !clips_[filteredIndices_[static_cast<size_t>(selectedIdx_)]].favCategory.empty();
+                addBtnPx(BTN_CLIP_CAT, S(398), dockY + S(11), S(84), S(34), L"Kategori ▾",
+                    hasCat ? Gc(30, 58, 110) : Gc(26, 33, 49),
+                    hasCat ? Gc(37, 99, 235) : Gc(36, 46, 68),
+                    hasCat ? Gc(96, 165, 250, 170) : Gc(46, 58, 84), hasSel);
+                addBtnPx(BTN_CLIP_SHARE, S(488), dockY + S(11), S(64), S(34), clipShareLbl,
+                    Gc(26, 33, 49), Gc(36, 46, 68), Gc(46, 58, 84), hasSel && !uploadBusy_);
+                addBtnPx(BTN_CLIP_RENAME, S(558), dockY + S(11), S(68), S(34), L"Adlandır",
+                    Gc(26, 33, 49), Gc(36, 46, 68), Gc(46, 58, 84), hasSel);
+                addBtnPx(BTN_CLIP_REVEAL, S(632), dockY + S(11), S(60), S(34), L"Klasör",
+                    Gc(26, 33, 49), Gc(36, 46, 68), Gc(46, 58, 84), hasSel);
+                addBtnPx(BTN_CLIP_DELETE, S(698), dockY + S(11), S(42), S(34), L"Sil",
+                    Gc(42, 22, 28), Gc(127, 29, 29), Gc(185, 28, 28, 110), hasSel);
+                rightAreaX = S(748);
+            } else {
+                addBtnPx(BTN_CLIP_PLAY, S(254), dockY + S(11), S(82), S(34), L"▶  İzle",
+                    Gc(37, 99, 235), Gc(59, 130, 246), Gc(96, 165, 250, 130), hasSel);
+                addBtnPx(BTN_CLIP_FAV, S(342), dockY + S(11), S(78), S(34), selFav ? L"★ Fav" : L"☆ Fav",
+                    selFav ? Gc(68, 52, 16) : Gc(26, 33, 49),
+                    selFav ? Gc(92, 68, 18) : Gc(36, 46, 68),
+                    selFav ? Gc(234, 179, 8, 140) : Gc(46, 58, 84), hasSel);
+                addBtnPx(BTN_CLIP_SHARE, S(426), dockY + S(11), S(82), S(34), clipShareLbl,
+                    Gc(26, 33, 49), Gc(36, 46, 68), Gc(46, 58, 84), hasSel && !uploadBusy_);
+                addBtnPx(BTN_CLIP_RENAME, S(514), dockY + S(11), S(78), S(34), L"Adlandır",
+                    Gc(26, 33, 49), Gc(36, 46, 68), Gc(46, 58, 84), hasSel);
+                addBtnPx(BTN_CLIP_REVEAL, S(598), dockY + S(11), S(74), S(34), L"Klasör",
+                    Gc(26, 33, 49), Gc(36, 46, 68), Gc(46, 58, 84), hasSel);
+                addBtnPx(BTN_CLIP_DELETE, S(678), dockY + S(11), S(48), S(34), L"Sil",
+                    Gc(42, 22, 28), Gc(127, 29, 29), Gc(185, 28, 28, 110), hasSel);
+            }
 
             std::wstring selUrl = hasSel ? clips_[filteredIndices_[static_cast<size_t>(selectedIdx_)]].shareUrl : L"";
             if (hasSel && !selUrl.empty() && !uploadBusy_) {
-                int boxX = S(736);
-                int boxW = std::max(S(60), cw - S(112) - boxX);
+                int boxX = rightAreaX;
+                int boxW = std::max(S(50), cw - S(112) - boxX);
                 RECT linkRc{ boxX, dockY + S(11), boxX + boxW, dockY + S(45) };
                 customButtons_.push_back({ BTN_CLIP_OPEN_LINK, linkRc, true });
                 bool linkHov = (hoverBtnId_ == BTN_CLIP_OPEN_LINK);
@@ -3296,7 +3611,7 @@ void MainWindow::PaintWindow(HDC targetDc, const RECT& dirty) {
                     copiedNow ? Gc(74, 222, 128, 160) : Gc(59, 130, 246, 110), true);
             } else {
                 g.DrawString(footerMsg_.c_str(), -1, &fSmall,
-                    Gdiplus::RectF((float)S(736), (float)(dockY + S(8)), (float)std::max(S(140), cw - S(762)), (float)S(40)), &sfLeft, &brMuted);
+                    Gdiplus::RectF((float)rightAreaX, (float)(dockY + S(8)), (float)std::max(S(130), cw - rightAreaX - S(26)), (float)S(40)), &sfLeft, &brMuted);
             }
             g.ResetTransform();
             g.ResetClip();
@@ -4370,6 +4685,13 @@ LRESULT MainWindow::OnMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                         if (!trimBusy_ && qi >= 0 && qi < static_cast<int>(montagePaths_.size())) {
                             montagePaths_.erase(montagePaths_.begin() + qi);
                         }
+                    } else if (target >= BTN_FAV_CAT_BASE && target < BTN_FAV_CAT_BASE + 1000) {
+                        size_t ci = static_cast<size_t>(target - BTN_FAV_CAT_BASE);
+                        if (ci < favCategories_.categories.size()) {
+                            activeFavCat_ = favCategories_.categories[ci];
+                            scrollY_ = 0;
+                            RebuildFilteredView();
+                        }
                     }
                     switch (target) {
                         case BTN_TAB_CLIPS:
@@ -4442,7 +4764,16 @@ LRESULT MainWindow::OnMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                             break;
                         case BTN_TOP_FAV_FILTER:
                             favOnly_ = !favOnly_;
+                            scrollY_ = 0;
                             RebuildFilteredView();
+                            break;
+                        case BTN_FAV_CAT_GENEL:
+                            activeFavCat_.clear();
+                            scrollY_ = 0;
+                            RebuildFilteredView();
+                            break;
+                        case BTN_FAV_CAT_ADD:
+                            CreateFavoriteCategoryInteractive(-1);
                             break;
                         case BTN_TOP_CLEAR_SEARCH:
                             if (edtSearch_) SetWindowTextW(edtSearch_, L"");
@@ -4451,6 +4782,13 @@ LRESULT MainWindow::OnMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                         case BTN_TOP_REFRESH: RefreshClips(); break;
                         case BTN_CLIP_PLAY: PlaySelected(); break;
                         case BTN_CLIP_FAV: ToggleFavoriteForViewIdx(); break;
+                        case BTN_CLIP_CAT: {
+                            RECT cli{}; GetClientRect(hwnd_, &cli);
+                            POINT pt{ S(398), cli.bottom - S(76) + S(11) };
+                            ClientToScreen(hwnd_, &pt);
+                            OpenClipCategoryMenu(selectedIdx_, pt, true);
+                            break;
+                        }
                         case BTN_CLIP_SHARE: ShareSelected(); break;
                         case BTN_CLIP_COPY_LINK: CopySelectedShareLink(); break;
                         case BTN_CLIP_OPEN_LINK: OpenSelectedShareLink(); break;
@@ -4714,22 +5052,64 @@ LRESULT MainWindow::OnMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_RBUTTONUP: {
             int mx = static_cast<short>(LOWORD(lParam));
             int my = static_cast<short>(HIWORD(lParam));
+            if (activeTab_ == 0 && !playerOpen_ && favOnly_) {
+                RECT cli{}; GetClientRect(hwnd_, &cli);
+                auto pills = ComputeFavCategoryPills(cli.right);
+                for (const auto& pill : pills) {
+                    if (pill.catIdx >= 0 &&
+                        static_cast<size_t>(pill.catIdx) < favCategories_.categories.size() &&
+                        mx >= pill.rc.left && mx <= pill.rc.right &&
+                        my >= pill.rc.top && my <= pill.rc.bottom) {
+                        std::wstring catName = favCategories_.categories[static_cast<size_t>(pill.catIdx)];
+                        HMENU cm = CreatePopupMenu();
+                        if (cm) {
+                            AppendMenuW(cm, MF_STRING, 1, L"Kategori Adını Değiştir...");
+                            AppendMenuW(cm, MF_STRING, 2, L"Kategoriyi Sil");
+                            POINT pt{ mx, my };
+                            ClientToScreen(hwnd_, &pt);
+                            int cmd = static_cast<int>(TrackPopupMenuEx(cm,
+                                TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, pt.x, pt.y, hwnd_, nullptr));
+                            DestroyMenu(cm);
+                            if (cmd == 1) RenameFavoriteCategoryInteractive(catName);
+                            else if (cmd == 2) DeleteFavoriteCategoryInteractive(catName);
+                        }
+                        return 0;
+                    }
+                }
+            }
             int card = HitTestCard(mx, my);
             if (card >= 0) {
                 selectedIdx_ = card;
                 InvalidateRect(hwnd_, nullptr, FALSE);
-                bool isFav = clips_[filteredIndices_[static_cast<size_t>(card)]].isFavorite;
+                const ClipItem& clip = clips_[filteredIndices_[static_cast<size_t>(card)]];
+                bool isFav = clip.isFavorite;
                 POINT pt{ mx, my };
                 ClientToScreen(hwnd_, &pt);
                 HMENU m = CreatePopupMenu();
-                AppendMenuW(m, MF_STRING, ID_CTX_PLAY, L"İzle (Uygulama İçi)");
-                AppendMenuW(m, MF_STRING, ID_CTX_FAV, isFav ? L"☆ Favorilerden Çıkar" : L"★ Favorilere Ekle");
-                AppendMenuW(m, MF_STRING, ID_CTX_RENAME, L"Adını Değiştir...");
-                AppendMenuW(m, MF_STRING, ID_CTX_REVEAL, L"Klasörde Göster");
+                HMENU subCat = CreatePopupMenu();
+                constexpr UINT kCtxGenel = 100;
+                constexpr UINT kCtxNewCat = 101;
+                constexpr UINT kCtxCatBase = 1000;
+                AppendMenuW(m, MF_STRING, 1, L"İzle (Uygulama İçi)");
+                AppendMenuW(m, MF_STRING, 2, isFav ? L"☆ Favorilerden Çıkar" : L"★ Favorilere Ekle");
+                if (subCat) {
+                    AppendClipCategorySubmenu(subCat, clip, isFav, kCtxGenel, kCtxNewCat, kCtxCatBase);
+                    AppendMenuW(m, MF_POPUP, reinterpret_cast<UINT_PTR>(subCat),
+                        isFav ? L"Kategoriye Taşı" : L"★ Favori Kategorisine Ekle");
+                }
+                AppendMenuW(m, MF_STRING, 3, L"Adını Değiştir...");
+                AppendMenuW(m, MF_STRING, 4, L"Klasörde Göster");
                 AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-                AppendMenuW(m, MF_STRING, ID_CTX_DELETE, L"Sil (Çöp Kutusu)");
-                TrackPopupMenu(m, TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd_, nullptr);
+                AppendMenuW(m, MF_STRING, 5, L"Sil (Çöp Kutusu)");
+                int cmd = static_cast<int>(TrackPopupMenuEx(m,
+                    TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, pt.x, pt.y, hwnd_, nullptr));
                 DestroyMenu(m);
+                if (cmd == 1) PlaySelected();
+                else if (cmd == 2) ToggleFavoriteForViewIdx();
+                else if (cmd == 3) RenameSelected();
+                else if (cmd == 4) RevealSelected();
+                else if (cmd == 5) DeleteSelected();
+                else if (cmd > 0) HandleClipCategoryMenuCmd(card, cmd, true, kCtxGenel, kCtxNewCat, kCtxCatBase);
             }
             return 0;
         }
@@ -5600,8 +5980,8 @@ void MainWindow::ShowUpdateNotesModal() {
 
     st.tag = updater_.LatestTag();
     st.notes =
-        L"• Discord Sıkıştırmada Tam 60 FPS Koruması: 'Discord ≤20 MB' ve 'Discord ≤10 MB' çıktılarında kare hızı (FPS) artık kesinlikle düşürülmez; klibiniz 60 FPS ise yine akıcı 60 FPS kalır.\r\n\r\n"
-        L"• Gereksiz Boyut Kesintisi Giderildi: Hedef boyut payı ve ses bit hızı dengelendi; klipler 18 MB'a kadar gereksiz sıkıştırılmak yerine 20 MB sınırının hemen altında (~19 MB) çok daha yüksek görüntü kalitesiyle kaydedilir ve seçilen kesit zaten sınırın altındaysa kayıpsız aktarılır.\r\n\r\n"
+        L"• Favori Kliplerim İçin Manuel Kategoriler: Favori kliplerinizde '+ Kategori' ile istediğiniz oyun/konu kategorilerini (Roblox, Valorant, LoL vb.) kendiniz oluşturabilirsiniz. Bir kategoriye taşıdığınız klip karışıklık olmaması için yalnızca o kategoride görünür; kategori sekmelerine sağ tıklayarak ad değiştirebilir veya silebilirsiniz.\r\n\r\n"
+        L"• Discord Sıkıştırmada Tam 60 FPS Koruması: 'Discord ≤20 MB' ve 'Discord ≤10 MB' çıktılarında kare hızı (FPS) artık düşürülmez (60 FPS korunur) ve gereksiz 3-4 MB ek sıkıştırma yapılmaz.\r\n\r\n"
         L"• 'Link Al' & Güvenlik Güncellemeleri: Catbox bayt doğrulaması, 25 MB üzeri kliplerin Gofile EU ile tam yüklenmesi, Web Aktarımı XSS/CSP sertleştirmesi ve masaüstü kısayolu/sürüm koruması dahildir.";
     st.brBg = CreateSolidBrush(RGB(16, 20, 29));
     st.brEdit = CreateSolidBrush(RGB(22, 28, 42));

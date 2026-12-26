@@ -100,6 +100,12 @@ private:
         RECT rc{};
         bool enabled = true;
     };
+    struct FavCatPillRect {
+        int btnId = 0;
+        int catIdx = -1; // -1 = Genel, -2 = + Kategori, >= 0 = favCategories_.categories[catIdx]
+        RECT rc{};
+    };
+    std::vector<FavCatPillRect> ComputeFavCategoryPills(int cw, int* outBottomY = nullptr) const;
     void PaintWindow(HDC hdc, const RECT& dirty);
     void FreeBackbuffer();
     void UpdateLayoutForSize(int cw, int ch);
@@ -115,6 +121,13 @@ private:
 
     // Clip actions
     void ToggleFavoriteForViewIdx(int viewIdx = -1);
+    void AssignClipCategoryForViewIdx(int viewIdx, const std::wstring& catName, bool makeFavIfNeeded = false);
+    void CreateFavoriteCategoryInteractive(int assignToViewIdx = -1);
+    void RenameFavoriteCategoryInteractive(const std::wstring& oldCat);
+    void DeleteFavoriteCategoryInteractive(const std::wstring& catName);
+    void AppendClipCategorySubmenu(HMENU parentMenu, const ClipItem& clip, bool isFav, UINT cmdGenel, UINT cmdNewCat, UINT cmdCatBase) const;
+    void HandleClipCategoryMenuCmd(int viewIdx, int cmd, bool makeFavIfNeeded, UINT cmdGenel, UINT cmdNewCat, UINT cmdCatBase);
+    void OpenClipCategoryMenu(int viewIdx, POINT screenPt, bool bottomAlign);
     void PlaySelected();
     void PlayExternalSelected();
     void RevealSelected();
@@ -482,6 +495,8 @@ private:
 
     // Gallery search & favorites state
     bool favOnly_ = false;
+    FavCategoryData favCategories_;
+    std::wstring activeFavCat_; // Empty = Genel (uncategorized favorites)
     std::wstring searchQuery_;
     std::vector<size_t> filteredIndices_;
     HWND edtSearch_ = nullptr;

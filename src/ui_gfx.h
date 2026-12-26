@@ -58,12 +58,15 @@ enum CustomBtnId {
     BTN_TOP_REFRESH,
     BTN_CLIP_PLAY,
     BTN_CLIP_FAV,
+    BTN_CLIP_CAT,
     BTN_CLIP_SHARE,
     BTN_CLIP_COPY_LINK,
     BTN_CLIP_OPEN_LINK,
     BTN_CLIP_RENAME,
     BTN_CLIP_REVEAL,
     BTN_CLIP_DELETE,
+    BTN_FAV_CAT_GENEL,
+    BTN_FAV_CAT_ADD,
     BTN_SET_720P,
     BTN_SET_1080P,
     BTN_SET_CHECK_UPDATE,
@@ -158,7 +161,8 @@ enum CustomBtnId {
     BTN_STU_ADD_CLIP_BASE = 6000,
     BTN_STU_ADD_MUSIC_BASE = 7000,
     BTN_STU_ADD_FX_BASE   = 8000,
-    BTN_STU_ADD_OVR_BASE  = 9000
+    BTN_STU_ADD_OVR_BASE  = 9000,
+    BTN_FAV_CAT_BASE      = 10000
 };
 
 inline Gdiplus::Color Gc(uint8_t r, uint8_t g, uint8_t b, uint8_t a = 255) {
