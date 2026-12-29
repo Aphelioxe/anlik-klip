@@ -75,8 +75,10 @@ private:
     void ClampScroll();
 
     // Embedded MFPlay player + trimmer
-    void OpenEmbeddedPlayer(int viewIdx);
-    void CloseEmbeddedPlayer();
+    void OpenEmbeddedPlayer(int viewIdx, bool keepFullscreen = false);
+    void CloseEmbeddedPlayer(bool keepFullscreen = false);
+    int GetCurrentPlayerViewIdx() const;
+    void StepEmbeddedClip(int delta);
     void TogglePlayerPlayPause();
     void SeekPlayerRelative(double deltaSec);
     void SeekPlayerAbsolute(double targetSec);

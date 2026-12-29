@@ -641,14 +641,21 @@ bool MainWindow::HandlePreTranslateMessage(const MSG& msg) {
     // Embedded player keyboard shortcuts
     if (activeTab_ == 0 && playerOpen_ && !trimBusy_ && msg.message == WM_KEYDOWN) {
         UINT vk = static_cast<UINT>(msg.wParam);
+        const bool noMod = !(GetKeyState(VK_CONTROL) & 0x8000) && !(GetKeyState(VK_MENU) & 0x8000);
         if (vk == VK_SPACE) { TogglePlayerPlayPause(); return true; }
         if (vk == VK_LEFT)  { SeekPlayerRelative(-5.0); return true; }
         if (vk == VK_RIGHT) { SeekPlayerRelative(+5.0); return true; }
+        if (noMod && (vk == VK_NEXT || vk == 'N'))  { StepEmbeddedClip(+1); return true; }
+        if (noMod && (vk == VK_PRIOR || vk == 'P')) { StepEmbeddedClip(-1); return true; }
         if (vk == 'F' || vk == VK_F11) { TogglePlayerFullscreen(); return true; }
         if (vk == VK_ESCAPE) {
             if (playerFullscreen_) TogglePlayerFullscreen();
             else if (trimMode_) ToggleTrimMode();
-            else CloseEmbeddedPlayer();
+            else {
+                std::wstring prevPath = playerClipPath_;
+                CloseEmbeddedPlayer();
+                RebuildFilteredView(prevPath);
+            }
             return true;
         }
     }
@@ -1178,9 +1185,10 @@ LRESULT CALLBACK MainWindow::VideoHostProc(HWND hwnd, UINT msg, WPARAM wParam, L
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
-void MainWindow::OpenEmbeddedPlayer(int viewIdx) {
+void MainWindow::OpenEmbeddedPlayer(int viewIdx, bool keepFullscreen) {
     if (viewIdx < 0 || viewIdx >= static_cast<int>(filteredIndices_.size()) || !hwnd_) return;
-    CloseEmbeddedPlayer();
+    CloseEmbeddedPlayer(keepFullscreen);
+    footerMsg_.clear();
 
     static bool vReg = false;
     const wchar_t* vCls = L"AnlikKlipVideoHost";
@@ -1285,17 +1293,23 @@ void MainWindow::OpenEmbeddedPlayer(int viewIdx) {
     UpdateGalleryControlVisibility();
     {
         RECT cli{}; GetClientRect(hwnd_, &cli);
-        UpdateLayoutForSize(cli.right, cli.bottom);
+        if (playerFullscreen_) {
+            if (videoHwnd_) {
+                SetWindowPos(videoHwnd_, nullptr, 0, 0, cli.right, std::max<LONG>(100L, cli.bottom - S(62)), SWP_NOZORDER | SWP_SHOWWINDOW);
+            }
+        } else {
+            UpdateLayoutForSize(cli.right, cli.bottom);
+        }
     }
     SetTimer(hwnd_, TIMER_PLAYER_ID, 80, nullptr);
     StartWaveformWorker();
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
-void MainWindow::CloseEmbeddedPlayer() {
+void MainWindow::CloseEmbeddedPlayer(bool keepFullscreen) {
     StopWaveformWorker();
     StopHoverScrubWorker();
-    if (playerFullscreen_) {
+    if (playerFullscreen_ && !keepFullscreen) {
         TogglePlayerFullscreen();
     }
     StopTrimWorker();
@@ -1328,6 +1342,30 @@ void MainWindow::CloseEmbeddedPlayer() {
     trimBusy_ = false;
     UpdateGalleryControlVisibility();
     if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+int MainWindow::GetCurrentPlayerViewIdx() const {
+    if (selectedIdx_ >= 0 && selectedIdx_ < static_cast<int>(filteredIndices_.size())) {
+        const size_t rawIdx = filteredIndices_[static_cast<size_t>(selectedIdx_)];
+        if (_wcsicmp(clips_[rawIdx].filePath.c_str(), playerClipPath_.c_str()) == 0) {
+            return selectedIdx_;
+        }
+    }
+    for (size_t i = 0; i < filteredIndices_.size(); ++i) {
+        if (_wcsicmp(clips_[filteredIndices_[i]].filePath.c_str(), playerClipPath_.c_str()) == 0) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
+void MainWindow::StepEmbeddedClip(int delta) {
+    if (!playerOpen_ || trimBusy_ || delta == 0) return;
+    const int cur = GetCurrentPlayerViewIdx();
+    if (cur < 0) return;
+    const int next = cur + delta;
+    if (next < 0 || next >= static_cast<int>(filteredIndices_.size())) return;
+    OpenEmbeddedPlayer(next, playerFullscreen_);
 }
 
 void MainWindow::StopTrimWorker() {
@@ -2054,9 +2092,9 @@ RECT MainWindow::GetVolumeBarRect() const {
         return RECT{ cw - S(230), ch - S(28), cw - S(126), ch - S(8) };
     }
     if (trimMode_) {
-        return RECT{ cw - S(140), ch - S(148), cw - S(34), ch - S(124) };
+        return RECT{ cw - S(118), ch - S(148), cw - S(34), ch - S(124) };
     }
-    return RECT{ cw - S(140), ch - S(118), cw - S(34), ch - S(94) };
+    return RECT{ cw - S(118), ch - S(118), cw - S(34), ch - S(94) };
 }
 
 RECT MainWindow::GetGameVolBarRect() const {
@@ -2936,6 +2974,9 @@ void MainWindow::PaintWindow(HDC targetDc, const RECT& dirty) {
             };
 
             bool canPlay = playerReady_ && !trimBusy_;
+            const int curVi = GetCurrentPlayerViewIdx();
+            const bool canPrev = !trimBusy_ && (curVi > 0);
+            const bool canNext = !trimBusy_ && (curVi >= 0) && (curVi + 1 < static_cast<int>(filteredIndices_.size()));
             int by = ch - S(34);
             addFsBtn(BTN_PLY_PLAYPAUSE, S(16), by, S(96), S(28),
                 playerPlaying_ ? L"⏸ Duraklat" : (playerEnded_ ? L"↻ Tekrar" : L"▶ Oynat"),
@@ -2948,7 +2989,15 @@ void MainWindow::PaintWindow(HDC targetDc, const RECT& dirty) {
 
             wchar_t timeTxt[64] = {};
             swprintf(timeTxt, 64, L"%ls / %ls", FormatDurClock(playerPosSec_).c_str(), FormatDurClock(playerDurSec_).c_str());
-            g.DrawString(timeTxt, -1, &fBold, Gdiplus::RectF((float)S(288), (float)by, (float)S(160), (float)S(28)), &sfLeft, &brText);
+            g.DrawString(timeTxt, -1, &fBold, Gdiplus::RectF((float)S(286), (float)by, (float)S(104), (float)S(28)), &sfLeft, &brText);
+
+            addFsBtn(BTN_PLY_PREV, S(396), by, S(74), S(28), L"‹ Önceki", Gc(32, 39, 53), Gc(44, 54, 72), Gc(56, 68, 90), canPrev);
+            addFsBtn(BTN_PLY_NEXT, S(476), by, S(82), S(28), L"Sonraki ›", Gc(49, 46, 129), Gc(67, 56, 202), Gc(129, 140, 248, 175), canNext);
+            if (curVi >= 0 && !filteredIndices_.empty() && cw >= S(960)) {
+                wchar_t fsIdxTxt[32] = {};
+                swprintf(fsIdxTxt, 32, L"%d / %zu", curVi + 1, filteredIndices_.size());
+                g.DrawString(fsIdxTxt, -1, &fSmall, Gdiplus::RectF((float)S(566), (float)by, (float)S(80), (float)S(28)), &sfLeft, &brMuted);
+            }
 
             addFsBtn(BTN_PLY_MUTE, cw - S(284), by, S(48), S(28), playerMuted_ ? L"Sessiz" : L"Ses",
                 playerMuted_ ? Gc(180, 83, 9) : Gc(32, 39, 53),
@@ -3173,11 +3222,15 @@ void MainWindow::PaintWindow(HDC targetDc, const RECT& dirty) {
             const int timeY = trimMode_ ? (ch - S(184)) : (ch - S(152));
             const int btnY  = trimMode_ ? (ch - S(156)) : (ch - S(126));
 
+            const int curVi = GetCurrentPlayerViewIdx();
+            const bool canPrev = !trimBusy_ && (curVi > 0);
+            const bool canNext = !trimBusy_ && (curVi >= 0) && (curVi + 1 < static_cast<int>(filteredIndices_.size()));
+
             wchar_t timeTxt[64] = {};
             swprintf(timeTxt, 64, L"%ls  /  %ls",
                 FormatDurClock(playerPosSec_).c_str(), FormatDurClock(playerDurSec_).c_str());
             g.DrawString(timeTxt, -1, &fBold,
-                Gdiplus::RectF((float)S(254), (float)timeY, (float)S(150), (float)S(22)), &sfLeft, &brText);
+                Gdiplus::RectF((float)S(254), (float)timeY, (float)S(trimMode_ ? 150 : 108), (float)S(22)), &sfLeft, &brText);
 
             if (trimMode_) {
                 double spanSec = std::max(0.0, trimEndSec_ - trimStartSec_);
@@ -3189,32 +3242,57 @@ void MainWindow::PaintWindow(HDC targetDc, const RECT& dirty) {
                 Gdiplus::SolidBrush brMint(Gc(110, 231, 183));
                 g.DrawString(trimInfo, -1, &fSmall,
                     Gdiplus::RectF((float)S(410), (float)timeY, (float)std::max(S(240), cw - S(434)), (float)S(22)), &sfLeft, &brMint);
-            } else if (!playerReady_ && !trimBusy_) {
-                g.DrawString(L"Video hazırlanıyor...", -1, &fSmall,
-                    Gdiplus::RectF((float)S(416), (float)timeY, (float)S(200), (float)S(22)), &sfLeft, &brMuted);
+            } else {
+                int hintX = S(370);
+                if (curVi >= 0 && !filteredIndices_.empty()) {
+                    wchar_t clipIdxTxt[48] = {};
+                    swprintf(clipIdxTxt, 48, L"Klip %d / %zu", curVi + 1, filteredIndices_.size());
+                    FillRoundRect(g, (float)S(366), (float)(timeY + S(1)), (float)S(84), (float)S(20), (float)S(10), Gc(28, 36, 54));
+                    StrokeRoundRect(g, (float)S(366), (float)(timeY + S(1)), (float)S(84), (float)S(20), (float)S(10), Gc(54, 70, 102));
+                    Gdiplus::SolidBrush brIdx(Gc(148, 163, 184));
+                    g.DrawString(clipIdxTxt, -1, &fSmall,
+                        Gdiplus::RectF((float)S(366), (float)(timeY + S(1)), (float)S(84), (float)S(20)), &sfCenter, &brIdx);
+                    hintX = S(458);
+                }
+                if (!playerReady_ && !trimBusy_) {
+                    g.DrawString(L"Video hazırlanıyor...", -1, &fSmall,
+                        Gdiplus::RectF((float)hintX, (float)timeY, (float)S(200), (float)S(22)), &sfLeft, &brMuted);
+                }
             }
 
             // Transport buttons
             bool canPlay = playerReady_ && !trimBusy_;
-            addBtnPx(BTN_PLY_PLAYPAUSE, S(254), btnY, S(98), S(34),
+            addBtnPx(BTN_PLY_PLAYPAUSE, S(254), btnY, S(88), S(34),
                 playerPlaying_ ? L"⏸ Duraklat" : (playerEnded_ ? L"↻ Tekrar" : L"▶ Oynat"),
                 Gc(37, 99, 235), Gc(59, 130, 246), Gc(96, 165, 250, 150), canPlay);
-            addBtnPx(BTN_PLY_MINUS5, S(358), btnY, S(52), S(34), L"-5 sn", Gc(32, 39, 53), Gc(44, 54, 72), Gc(56, 68, 90), canPlay);
-            addBtnPx(BTN_PLY_PLUS5, S(416), btnY, S(52), S(34), L"+5 sn", Gc(32, 39, 53), Gc(44, 54, 72), Gc(56, 68, 90), canPlay);
-            addBtnPx(BTN_PLY_RESTART, S(474), btnY, S(54), S(34), L"Başa", Gc(32, 39, 53), Gc(44, 54, 72), Gc(56, 68, 90), canPlay);
+            addBtnPx(BTN_PLY_MINUS5, S(346), btnY, S(44), S(34), L"-5 sn", Gc(32, 39, 53), Gc(44, 54, 72), Gc(56, 68, 90), canPlay);
+            addBtnPx(BTN_PLY_PLUS5, S(394), btnY, S(44), S(34), L"+5 sn", Gc(32, 39, 53), Gc(44, 54, 72), Gc(56, 68, 90), canPlay);
+            addBtnPx(BTN_PLY_RESTART, S(442), btnY, S(44), S(34), L"Başa", Gc(32, 39, 53), Gc(44, 54, 72), Gc(56, 68, 90), canPlay);
 
             wchar_t rateStr[16] = {};
             swprintf(rateStr, 16, L"%.1fx", playerRate_);
-            addBtnPx(BTN_PLY_RATE, S(534), btnY, S(46), S(34), rateStr, Gc(32, 39, 53), Gc(44, 54, 72), Gc(56, 68, 90), canPlay);
+            addBtnPx(BTN_PLY_RATE, S(490), btnY, S(36), S(34), rateStr, Gc(32, 39, 53), Gc(44, 54, 72), Gc(56, 68, 90), canPlay);
 
-            addBtnPx(BTN_PLY_TRIM, S(586), btnY, S(96), S(34), L"✂ Düzenle",
+            addBtnPx(BTN_PLY_TRIM, S(530), btnY, S(82), S(34), L"✂ Düzenle",
                 trimMode_ ? Gc(13, 148, 136) : Gc(32, 39, 53),
                 trimMode_ ? Gc(20, 184, 166) : Gc(44, 54, 72),
                 trimMode_ ? Gc(94, 234, 212) : Gc(56, 68, 90), canPlay);
 
-            addBtnPx(BTN_PLY_FULLSCREEN, cw - S(232), btnY, S(32), S(34), L"⛶", Gc(32, 39, 53), Gc(44, 54, 72), Gc(56, 68, 90), canPlay);
+            if (cw >= S(1000)) {
+                addBtnPx(BTN_PLY_PREV, S(622), btnY, S(74), S(34), L"‹ Önceki",
+                    Gc(32, 39, 53), Gc(44, 54, 72), Gc(56, 68, 90), canPrev);
+                addBtnPx(BTN_PLY_NEXT, S(700), btnY, S(80), S(34), L"Sonraki ›",
+                    Gc(49, 46, 129), Gc(67, 56, 202), Gc(129, 140, 248, 175), canNext);
+            } else {
+                addBtnPx(BTN_PLY_PREV, S(616), btnY, S(28), S(34), L"‹",
+                    Gc(32, 39, 53), Gc(44, 54, 72), Gc(56, 68, 90), canPrev);
+                addBtnPx(BTN_PLY_NEXT, S(648), btnY, S(60), S(34), L"Sonraki",
+                    Gc(49, 46, 129), Gc(67, 56, 202), Gc(129, 140, 248, 175), canNext);
+            }
 
-            addBtnPx(BTN_PLY_MUTE, cw - S(194), btnY, S(48), S(34), playerMuted_ ? L"Sessiz" : L"Ses",
+            addBtnPx(BTN_PLY_FULLSCREEN, cw - S(208), btnY, S(30), S(34), L"⛶", Gc(32, 39, 53), Gc(44, 54, 72), Gc(56, 68, 90), canPlay);
+
+            addBtnPx(BTN_PLY_MUTE, cw - S(174), btnY, S(46), S(34), playerMuted_ ? L"Sessiz" : L"Ses",
                 playerMuted_ ? Gc(180, 83, 9) : Gc(32, 39, 53),
                 playerMuted_ ? Gc(217, 119, 6) : Gc(44, 54, 72), Gc(56, 68, 90), canPlay);
 
@@ -4921,7 +4999,14 @@ LRESULT MainWindow::OnMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                         }
 
                         // Embedded Player & Trim buttons
-                        case BTN_PLY_BACK: CloseEmbeddedPlayer(); break;
+                        case BTN_PLY_BACK: {
+                            std::wstring prevPath = playerClipPath_;
+                            CloseEmbeddedPlayer();
+                            RebuildFilteredView(prevPath);
+                            break;
+                        }
+                        case BTN_PLY_PREV: StepEmbeddedClip(-1); break;
+                        case BTN_PLY_NEXT: StepEmbeddedClip(+1); break;
                         case BTN_PLY_FAV: ToggleFavoriteForViewIdx(); break;
                         case BTN_PLY_SHARE: ShareSelected(); break;
                         case BTN_PLY_COPY_FILE: {
@@ -5980,9 +6065,9 @@ void MainWindow::ShowUpdateNotesModal() {
 
     st.tag = updater_.LatestTag();
     st.notes =
-        L"• Favori Kliplerim İçin Manuel Kategoriler: Favori kliplerinizde '+ Kategori' ile istediğiniz oyun/konu kategorilerini (Roblox, Valorant, LoL vb.) kendiniz oluşturabilirsiniz. Bir kategoriye taşıdığınız klip karışıklık olmaması için yalnızca o kategoride görünür; kategori sekmelerine sağ tıklayarak ad değiştirebilir veya silebilirsiniz.\r\n\r\n"
-        L"• Discord Sıkıştırmada Tam 60 FPS Koruması: 'Discord ≤20 MB' ve 'Discord ≤10 MB' çıktılarında kare hızı (FPS) artık düşürülmez (60 FPS korunur) ve gereksiz 3-4 MB ek sıkıştırma yapılmaz.\r\n\r\n"
-        L"• 'Link Al' & Güvenlik Güncellemeleri: Catbox bayt doğrulaması, 25 MB üzeri kliplerin Gofile EU ile tam yüklenmesi, Web Aktarımı XSS/CSP sertleştirmesi ve masaüstü kısayolu/sürüm koruması dahildir.";
+        L"• İzlerken Önceki / Sonraki Klip Geçişi: Klibi izlerken oynatıcı çubuğunda (ve tam ekranda) bulunan '‹ Önceki' ve 'Sonraki ›' tuşlarıyla (ya da PageUp / PageDown ve P / N tuşlarıyla) geri çıkmadan doğrudan sıradaki klibe geçebilirsiniz.\r\n\r\n"
+        L"• Favori Kliplerim İçin Manuel Kategoriler: Favori kliplerinizde '+ Kategori' ile istediğiniz oyun/konu kategorilerini (Roblox, Valorant, LoL vb.) kendiniz oluşturabilirsiniz. Bir kategoriye taşıdığınız klip yalnızca o kategoride görünür.\r\n\r\n"
+        L"• Discord Sıkıştırmada Tam 60 FPS Koruması: 'Discord ≤20 MB' ve 'Discord ≤10 MB' çıktılarında kare hızı (FPS) artık düşürülmez (60 FPS korunur) ve gereksiz boyut kırpması yapılmaz.";
     st.brBg = CreateSolidBrush(RGB(16, 20, 29));
     st.brEdit = CreateSolidBrush(RGB(22, 28, 42));
     st.fFont = CreateFontW(-MulDiv(9, static_cast<int>(dpi_), 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
